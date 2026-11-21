@@ -1,5 +1,6 @@
 //! Complete legacy mobile repair activation before opening any chain database.
 use super::*;
+use std::io::Write;
 
 fn failure(message: impl Into<String>) -> Error {
 	Error::InvalidPersistedChainState(message.into())
@@ -104,9 +105,633 @@ pub(super) fn finish_activation(root: &Path) -> Result<(), Error> {
 	Ok(())
 }
 
+const MAX_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
+const JOURNAL: &str = "ancestor-rewind.json";
+use mwc_crates::serde::{Deserialize, Serialize};
+#[derive(Serialize, Deserialize)]
+#[serde(crate = "mwc_crates::serde")]
+struct Journal(
+	u32,
+	String,
+	String,
+	String,
+	String,
+	Vec<(String, u64, Option<Vec<u8>>)>,
+);
+
+pub(super) fn has_pending(root: &Path) -> bool {
+	fs::symlink_metadata(root.join(JOURNAL)).is_ok()
+}
+fn checksum(bytes: &[u8]) -> String {
+	mwc_crates::hex::encode(mwc_crates::blake2_rfc::blake2b::blake2b(32, &[], bytes).as_bytes())
+}
+#[cfg(test)]
+fn publish(root: &Path, journal: &Journal) -> Result<(), Error> {
+	let bytes = mwc_crates::serde_json::to_vec(journal).map_err(|e| failure(e.to_string()))?;
+	if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+		return Err(failure(
+			"rewind journal exceeds 8 MiB limit; chain unchanged",
+		));
+	}
+	// Atomic publication uses a uniquely-created metadata file, never a chain
+	// file or a predictable temporary path that could alias one.
+	mwc_store::save_via_temp_file(root.join(JOURNAL), ".rewind-pending", |file| {
+		file.write_all(checksum(&bytes).as_bytes())?;
+		file.write_all(b"\n")?;
+		#[cfg(test)]
+		if PUBLISH_FULL.with(|v| v.replace(false)) {
+			return Err(std::io::Error::from_raw_os_error(28));
+		}
+		file.write_all(&bytes)
+	})
+	.map_err(io)
+}
+fn load(root: &Path) -> Result<Journal, Error> {
+	let path = root.join(JOURNAL);
+	if fs::symlink_metadata(&path).map_err(io)?.len() > MAX_JOURNAL_BYTES + 65 {
+		return Err(failure("oversized rewind journal; chain preserved"));
+	}
+	if !fs::symlink_metadata(&path)
+		.map_err(io)?
+		.file_type()
+		.is_file()
+	{
+		return Err(failure("rewind journal is not a regular file"));
+	}
+	let bytes = fs::read(path).map_err(io)?;
+	if bytes.len() < 65 || bytes[64] != b'\n' || checksum(&bytes[65..]).as_bytes() != &bytes[..64] {
+		return Err(failure("invalid rewind journal checksum; chain preserved"));
+	}
+	mwc_crates::serde_json::from_slice(&bytes[65..])
+		.map_err(|e| failure(format!("invalid rewind journal: {}", e)))
+}
+fn regular(root: &Path, relative: &str) -> Result<PathBuf, Error> {
+	let parts: Vec<_> = relative.split('/').collect();
+	if parts.len() != 3
+		|| parts[0] != "txhashset"
+		|| !["output", "rangeproof", "kernel"].contains(&parts[1])
+		|| ![
+			"pmmr_hash.bin",
+			"pmmr_data.bin",
+			"pmmr_size.bin",
+			"pmmr_leaf.bin",
+		]
+		.contains(&parts[2])
+	{
+		return Err(failure("invalid rewind journal file"));
+	}
+	let mut path = root.to_path_buf();
+	for (i, part) in parts.iter().enumerate() {
+		path.push(part);
+		let metadata = fs::symlink_metadata(&path).map_err(io)?;
+		if metadata.file_type().is_symlink()
+			|| (i < 2 && !metadata.is_dir())
+			|| (i == 2 && !metadata.is_file())
+		{
+			return Err(failure("rewind refuses symlink or nonregular file"));
+		}
+	}
+	Ok(path)
+}
+fn apply(
+	root: &Path,
+	context_id: u32,
+	genesis: &Block,
+	journal: &Journal,
+	verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
+	invalid_blocks: &HashSet<Hash>,
+) -> Result<(), Error> {
+	if journal.0 != 1 || journal.1 != genesis.hash(context_id)?.to_hex() {
+		return Err(failure("rewind journal version or genesis mismatch"));
+	}
+	let store = ChainStore::new(
+		context_id,
+		root.to_str().ok_or_else(|| failure("invalid root"))?,
+	)?;
+	if store.pending_chain_operation()?.is_some() || root.join("local_checkpoint.conflict").exists()
+	{
+		return Err(failure(
+			"rewind cannot bypass pending chain operation or checkpoint conflict",
+		));
+	}
+	let target_hash = Hash::from_hex(&journal.3).map_err(|e| failure(e.to_string()))?;
+	let header = crate::checked_header_by_hash(context_id, &target_hash, "rewind target", |h| {
+		store.get_block_header(h)
+	})?;
+	if store.header_head()?.last_block_h.to_hex() != journal.4 {
+		return Err(failure("rewind journal selected branch changed"));
+	}
+	let current = store.head()?.last_block_h.to_hex();
+	if current != journal.2 && current != journal.3 {
+		return Err(failure("rewind journal body head changed"));
+	}
+	authenticate_persisted_header_for_recovery(context_id, &genesis.header, &header, verifier)?;
+	let mut cursor = header.clone();
+	while !invalid_blocks.is_empty() {
+		if invalid_blocks.contains(&cursor.hash(context_id)?) {
+			return Err(failure("rewind journal ancestor includes a rejected block"));
+		}
+		if cursor.height == 0 {
+			break;
+		}
+		cursor = crate::checked_previous_header(
+			context_id,
+			&cursor,
+			&mut HashSet::new(),
+			"rewind journal ancestry",
+			|h| store.get_block_header(h),
+		)?;
+	}
+	let target = Tip::try_from_header(&header)?;
+	let mut seen = HashSet::new();
+	// Check the whole plan before modifying any file, including restart after
+	// partial application. A shortened file may equal, never precede, its target.
+	for (name, length, bytes) in &journal.5 {
+		let path = regular(root, name)?;
+		if !seen.insert(name.clone()) {
+			return Err(failure("duplicate rewind journal file"));
+		}
+		if let Some(bytes) = bytes {
+			if !name.ends_with("/pmmr_leaf.bin") || bytes.len() as u64 != *length {
+				return Err(failure("invalid rewind membership payload"));
+			}
+		} else if name.ends_with("/pmmr_leaf.bin")
+			|| fs::metadata(path).map_err(io)?.len() < *length
+		{
+			return Err(failure("rewind would grow a file; chain preserved"));
+		}
+	}
+	for group in ["output", "rangeproof", "kernel"] {
+		if root
+			.join(format!("txhashset/{}/pmmr_size.bin", group))
+			.exists() && !seen.contains(&format!("txhashset/{}/pmmr_size.bin", group))
+		{
+			return Err(failure("missing rewind size metadata"));
+		}
+		for file in ["pmmr_hash.bin", "pmmr_data.bin"] {
+			if !seen.contains(&format!("txhashset/{}/{}", group, file)) {
+				return Err(failure("incomplete rewind journal"));
+			}
+		}
+	}
+	for group in ["output", "rangeproof"] {
+		if !seen.contains(&format!("txhashset/{}/pmmr_leaf.bin", group)) {
+			return Err(failure("missing rewind membership"));
+		}
+	}
+	// Enforce any local checkpoint policy before first persistent mutation.
+	{
+		let batch = store.batch_read()?;
+		batch.validate_checkpoint_header(&header)?;
+	}
+	step()?;
+	for (name, length, bytes) in &journal.5 {
+		let path = regular(root, name)?;
+		if let Some(bytes) = bytes {
+			mwc_store::save_via_temp_file(&path, ".rewind-tmp", |f| f.write_all(bytes))
+				.map_err(io)?;
+		} else {
+			let file = fs::OpenOptions::new().write(true).open(&path).map_err(io)?;
+			file.set_len(*length).map_err(io)?;
+			file.sync_all().map_err(io)?;
+		}
+		step()?;
+	}
+	let batch = store.batch_write()?;
+	batch.save_body_head(&target)?;
+	batch.set_output_pos_index_complete(false)?;
+	batch.set_kernel_pos_index_complete(false)?;
+	batch.set_spent_commitment_record_index_complete(false)?;
+	batch.commit()?;
+	step()?;
+	Ok(())
+}
+#[cfg(test)]
+thread_local! {
+	static INTERRUPT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+	static PUBLISH_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn step() -> Result<(), Error> {
+	#[cfg(test)]
+	INTERRUPT.with(|n| match n.get() {
+		Some(0) => {
+			n.set(None);
+			Err(Error::Stopped)
+		}
+		Some(v) => {
+			n.set(Some(v - 1));
+			Ok(())
+		}
+		None => Ok(()),
+	})?;
+	Ok(())
+}
+
+/// Resume only a previously published journal. New repair selection is not
+/// triggered here; upstream operation markers retain their recovery authority.
+pub(super) fn resume_pending(
+	secp: &Secp256k1,
+	context_id: u32,
+	db_root: &str,
+	genesis: &Block,
+	verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
+	invalid_blocks: &HashSet<Hash>,
+	status: Option<Arc<SyncState>>,
+	stop: Option<Arc<StopState>>,
+) -> Result<(), Error> {
+	let root = Path::new(db_root);
+	if !has_pending(root) {
+		return Ok(());
+	}
+	if stop.as_ref().is_some_and(|s| s.is_stopped()) {
+		return Err(Error::Stopped);
+	}
+	let journal = load(root)?;
+	apply(
+		root,
+		context_id,
+		genesis,
+		&journal,
+		verifier,
+		invalid_blocks,
+	)?;
+	// Validate the durable target and rebuild its derived index before retiring
+	// the journal. Do not run normal startup/denylist operations while this
+	// journal is active: those have their own durable operation markers.
+	{
+		let store = Arc::new(ChainStore::new(context_id, db_root)?);
+		let mut trees = TxHashSet::open(db_root.to_owned(), store.clone(), None, secp)?;
+		let mut headers = PMMRHandle::new(
+			root.join("header/header_head"),
+			false,
+			ProtocolVersion(1),
+			context_id,
+			None,
+			VariableSizeMetadataValidation::Full,
+		)?;
+		let header = store
+			.get_block_header(&Hash::from_hex(&journal.3).map_err(|e| failure(e.to_string()))?)?;
+		let target = Tip::try_from_header(&header)?;
+		let mut batch = store.batch_write()?;
+		let sums = txhashset::extending_with_head(
+			&mut headers,
+			&mut trees,
+			&mut batch,
+			target,
+			|ext, _| {
+				ext.extension.force_rollback();
+				ext.extension.validate(
+					&genesis.header,
+					false,
+					status.clone(),
+					&header,
+					stop.clone(),
+					secp,
+				)
+			},
+		)?;
+		trees.init_output_pos_index(&batch, status.clone(), stop.clone())?;
+		txhashset::extending_with_head(
+			&mut headers,
+			&mut trees,
+			&mut batch,
+			target,
+			|ext, child| {
+				ext.extension.force_rollback();
+				ext.extension.validate_output_pos_index(child, &header)
+			},
+		)?;
+		if let Some((utxo, kernels)) = sums {
+			batch.save_block_sums(&target.last_block_h, BlockSums::new(utxo, kernels))?;
+		}
+		batch.commit()?;
+	}
+	step()?;
+	// Remove only small journal metadata after the consistent ancestor is durable.
+	fs::remove_file(root.join(JOURNAL)).map_err(io)?;
+	sync_parent(&root.join(JOURNAL))?;
+	Ok(())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	use crate::tests::chain_test_helper::{build, genesis_block};
+	use mwc_core::core::{KernelFeatures, Transaction};
+	use mwc_core::{consensus, libtx};
+	use mwc_keychain::{ExtKeychain, Keychain};
+	fn add(chain: &Chain, secp: &mut Secp256k1, keys: &ExtKeychain, txs: &[Transaction]) -> Block {
+		let prev = chain.head_header().unwrap();
+		let next = consensus::next_difficulty(
+			0,
+			prev.height + 1,
+			chain.difficulty_iter().unwrap(),
+			&mut consensus::DifficultyCache::new(),
+		)
+		.unwrap();
+		let key = ExtKeychain::derive_key_id(1, (prev.height + 1) as u32 + 100, 0, 0, 0).unwrap();
+		let aggregate = mwc_core::core::transaction::aggregate(0, txs, secp).unwrap();
+		let binding = chain
+			.coinbase_binding_for_template(secp, &prev, &aggregate.body)
+			.unwrap();
+		let (output, kernel, opening) = libtx::reward::output_s2c(
+			0,
+			keys,
+			&libtx::ProofBuilder::new(secp, keys).unwrap(),
+			&key,
+			txs.iter().map(|tx| tx.fee().unwrap()).sum(),
+			prev.height + 1,
+			secp,
+			binding.digest().unwrap(),
+		)
+		.unwrap();
+		let reward = (output, kernel);
+		let mut block = Block::new(0, &prev, txs, next.difficulty, reward, secp).unwrap();
+		block.header.timestamp = prev.timestamp + mwc_crates::chrono::Duration::seconds(60);
+		block.header.pow.secondary_scaling = next.secondary_scaling;
+		block.coinbase_opening =
+			consensus::is_coinbase_binding_enabled(0, block.header.height).then_some(opening);
+		chain.set_txhashset_roots(secp, &mut block).unwrap();
+		block.header.pow.proof.edge_bits = global::min_edge_bits(0);
+		pow::pow_size(
+			0,
+			&mut block.header,
+			next.difficulty,
+			global::proofsize(0),
+			global::min_edge_bits(0),
+		)
+		.unwrap();
+		chain
+			.process_block(secp, block.clone(), Options::MINE, HashSet::new())
+			.unwrap();
+		block
+	}
+
+	#[test]
+	fn pending_journal_restores_spent_output_then_replays_bound_block() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		global::set_local_nrd_enabled(false);
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let root = dir.path().join("chain");
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let keys = ExtKeychain::from_seed(&secp, &[43; 32], false).unwrap();
+		let genesis = genesis_block(&mut secp, &keys);
+		let chain = open(&root, &genesis).unwrap();
+		for _ in 0..3 {
+			add(&chain, &mut secp, &keys, &[]);
+		}
+		let ancestor = chain.head_header().unwrap();
+		let coinbase = ExtKeychain::derive_key_id(1, 101, 0, 0, 0).unwrap();
+		let receive = ExtKeychain::derive_key_id(3, 0, 0, 500, 0).unwrap();
+		let proof = libtx::ProofBuilder::new(&secp, &keys).unwrap();
+		let tx = build::transaction(
+			0,
+			&mut secp,
+			KernelFeatures::Plain {
+				fee: 20000u32.try_into().unwrap(),
+			},
+			&[
+				build::feature_input(
+					consensus::MWC_FIRST_GROUP_REWARD,
+					mwc_core::core::OutputFeatures::Coinbase,
+					coinbase,
+				),
+				build::height_tagged_output(consensus::MWC_FIRST_GROUP_REWARD - 20000, receive, 4),
+			],
+			&keys,
+			&proof,
+		)
+		.unwrap();
+		let spent_block = add(&chain, &mut secp, &keys, &[tx]);
+
+		let expected = chain.head().unwrap();
+		let (_, _, journal) = plan_for_chain(&chain, &root, ancestor.height);
+		drop(chain);
+		publish(&root, &journal).unwrap();
+		// Interrupt after the output leaf membership replacement.
+		INTERRUPT.with(|v| v.set(Some(3)));
+		assert!(matches!(open(&root, &genesis), Err(Error::Stopped)));
+		let chain = open(&root, &genesis).unwrap();
+		assert_eq!(chain.head().unwrap().height, ancestor.height);
+		chain.validate(&secp, false).unwrap();
+		chain
+			.process_block(&mut secp, spent_block, Options::NONE, HashSet::new())
+			.unwrap();
+		assert_eq!(chain.head().unwrap(), expected);
+		chain.validate(&secp, false).unwrap();
+		drop(chain);
+		assert_eq!(open(&root, &genesis).unwrap().head().unwrap(), expected);
+	}
+
+	fn fixture(root: &Path) -> (Block, Tip, Journal) {
+		let chain = crate::tests::chain_test_helper::mine_chain(root.to_str().unwrap(), 5);
+		plan_for_chain(&chain, root, 2)
+	}
+
+	fn plan_for_chain(chain: &Chain, root: &Path, height: u64) -> (Block, Tip, Journal) {
+		let genesis = chain.genesis.clone();
+		let original = chain.head().unwrap();
+		let ancestor = chain.get_header_by_height(height).unwrap();
+		let mut headers = chain.header_pmmr.write();
+		let mut trees = chain.txhashset.write();
+		let mut batch = chain.store.batch_write().unwrap();
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let (_, files) = txhashset::preview_rewind(
+			&mut headers,
+			&mut trees,
+			&mut batch,
+			original,
+			|ext, child| {
+				ext.rewind(&ancestor, child, None)?;
+				ext.validate(&genesis.header, false, None, &ancestor, None, &secp)?;
+				Ok(())
+			},
+		)
+		.unwrap();
+		let plan = Journal(
+			1,
+			genesis.hash(0).unwrap().to_hex(),
+			original.last_block_h.to_hex(),
+			ancestor.hash(0).unwrap().to_hex(),
+			chain.header_head().unwrap().last_block_h.to_hex(),
+			files
+				.into_iter()
+				.map(|(p, n, b)| {
+					(
+						p.strip_prefix(root).unwrap().to_str().unwrap().to_owned(),
+						n,
+						b,
+					)
+				})
+				.collect(),
+		);
+		(genesis, original, plan)
+	}
+	fn open(root: &Path, genesis: &Block) -> Result<Chain, Error> {
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		Chain::init(
+			&secp,
+			0,
+			root.to_str().unwrap().to_owned(),
+			Arc::new(crate::types::NoopAdapter {}),
+			genesis.clone(),
+			pow::verify_size,
+			true,
+			HashSet::new(),
+			None,
+			None,
+			false,
+		)
+	}
+	fn snapshot(root: &Path, journal: &Journal) -> Vec<Vec<u8>> {
+		journal
+			.5
+			.iter()
+			.map(|(p, _, _)| fs::read(root.join(p)).unwrap())
+			.collect()
+	}
+	#[test]
+	fn pending_journal_resumes_each_persistent_boundary_and_replays_retained_blocks() {
+		// Nine PMMR files (including size metadata), preflight, HEAD commit and validated target: cover
+		// every step including the point immediately before journal retirement.
+		for boundary in 0..=11 {
+			let dir = mwc_crates::tempfile::tempdir().unwrap();
+			let root = dir.path().join("chain");
+			let (genesis, original, journal) = fixture(&root);
+			assert_eq!(journal.5.len(), 9);
+			publish(&root, &journal).unwrap();
+			INTERRUPT.with(|v| v.set(Some(boundary)));
+			assert!(
+				matches!(open(&root, &genesis), Err(Error::Stopped)),
+				"boundary {}",
+				boundary
+			);
+			assert!(has_pending(&root));
+			let chain = open(&root, &genesis).unwrap();
+			assert_eq!(chain.head().unwrap().height, 2);
+			assert!(!has_pending(&root));
+			let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+			chain.validate(&secp, false).unwrap();
+			for height in 3..=original.height {
+				let header = chain.get_header_by_height(height).unwrap();
+				let block = chain.get_block_for_header(&header).unwrap();
+				chain
+					.process_block(&mut secp, block, Options::NONE, HashSet::new())
+					.unwrap();
+			}
+			assert_eq!(chain.head().unwrap(), original);
+			drop(chain);
+			assert_eq!(open(&root, &genesis).unwrap().head().unwrap(), original);
+		}
+	}
+	#[test]
+	fn pending_journal_invalid_plans_preserve_all_pmmr_files() {
+		for fault in 0..6 {
+			let dir = mwc_crates::tempfile::tempdir().unwrap();
+			let root = dir.path().join("chain");
+			let (genesis, original, mut journal) = fixture(&root);
+			let before = snapshot(&root, &journal);
+			let names: Vec<_> = journal.5.iter().map(|(p, _, _)| p.clone()).collect();
+			match fault {
+				0 => {
+					journal.5.pop();
+				}
+				1 => {
+					journal.5.push(journal.5[0].clone());
+				}
+				2 => {
+					journal.5[0].1 = u64::MAX;
+				}
+				3 => {
+					journal.1 = "wrong genesis".into();
+				}
+				4 => {
+					journal.4 = "wrong selected branch".into();
+				}
+				_ => {
+					journal.5[0].0 = "../lmdb/data.mdb".into();
+				}
+			}
+			publish(&root, &journal).unwrap();
+			assert!(open(&root, &genesis).is_err(), "fault {}", fault);
+			assert!(has_pending(&root));
+			for (name, bytes) in names.iter().zip(before) {
+				assert_eq!(fs::read(root.join(name)).unwrap(), bytes);
+			}
+			assert_eq!(
+				ChainStore::new(0, root.to_str().unwrap())
+					.unwrap()
+					.head()
+					.unwrap(),
+				original
+			);
+		}
+	}
+	#[test]
+	fn pending_journal_checksum_and_failed_publication_preserve_chain() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let root = dir.path().join("chain");
+		let (genesis, original, mut journal) = fixture(&root);
+		let before = snapshot(&root, &journal);
+		PUBLISH_FULL.with(|v| v.set(true));
+		assert!(publish(&root, &journal).is_err());
+		assert!(!has_pending(&root));
+		assert_eq!(open(&root, &genesis).unwrap().head().unwrap(), original);
+		for contents in [b"".as_slice(), b"truncated", b"invalid checksum"] {
+			fs::write(root.join(JOURNAL), contents).unwrap();
+			assert!(open(&root, &genesis).is_err());
+			assert_eq!(snapshot(&root, &journal), before);
+		}
+		fs::remove_file(root.join(JOURNAL)).unwrap();
+		journal.5[0].2 = Some(vec![255; MAX_JOURNAL_BYTES as usize]);
+		assert!(publish(&root, &journal).is_err());
+		assert!(!has_pending(&root));
+	}
+	#[test]
+	fn pending_journal_respects_stop_checkpoint_and_upstream_marker() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let root = dir.path().join("chain");
+		let (genesis, _, journal) = fixture(&root);
+		let before = snapshot(&root, &journal);
+		publish(&root, &journal).unwrap();
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let stop = Arc::new(StopState::new());
+		stop.stop();
+		assert!(matches!(
+			resume_pending(
+				&secp,
+				0,
+				root.to_str().unwrap(),
+				&genesis,
+				pow::verify_size,
+				&HashSet::new(),
+				None,
+				Some(stop)
+			),
+			Err(Error::Stopped)
+		));
+		fs::write(root.join("local_checkpoint.conflict"), b"paused").unwrap();
+		assert!(open(&root, &genesis).is_err());
+		fs::remove_file(root.join("local_checkpoint.conflict")).unwrap();
+		{
+			let store = ChainStore::new(0, root.to_str().unwrap()).unwrap();
+			store
+				.set_pending_chain_operation(&PendingChainOperation::ResetToGenesis)
+				.unwrap();
+		}
+		assert!(open(&root, &genesis).is_err());
+		assert_eq!(snapshot(&root, &journal), before);
+		assert!(has_pending(&root));
+		assert_eq!(
+			ChainStore::new(0, root.to_str().unwrap())
+				.unwrap()
+				.pending_chain_operation()
+				.unwrap(),
+			Some(PendingChainOperation::ResetToGenesis)
+		);
+	}
+
 	#[test]
 	fn local_ancestor_legacy_activation_resumes_each_rename_boundary() {
 		for boundary in 0..=6 {

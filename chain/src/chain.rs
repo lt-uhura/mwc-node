@@ -902,6 +902,16 @@ impl Chain {
 	) -> Result<Chain, Error> {
 		Self::finish_local_repair_activation(&db_root)?;
 		validate_genesis_for_init(secp, context_id, &genesis, pow_verifier)?;
+		local_repair::resume_pending(
+			secp,
+			context_id,
+			&db_root,
+			&genesis,
+			pow_verifier,
+			&invalid_blocks,
+			sync_state.clone(),
+			stop_state.clone(),
+		)?;
 		if skip_start_blockchain_validation {
 			warn!("init: skipping startup blockchain data validation");
 		} else {

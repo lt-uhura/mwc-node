@@ -3834,7 +3834,30 @@ impl<'a> Extension<'a> {
 		&mut self,
 		header: &BlockHeader,
 		batch: &Batch<'_>,
+		progress: Option<&mut dyn FnMut(u64, u64) -> Result<(), Error>>,
+	) -> Result<(), Error> {
+		self.rewind_impl(header, batch, progress, false)
+	}
+
+	/// Preview-only recovery for PMMRs already shorter than intermediate headers.
+	/// Authenticate every undo block as normal, then restore the target membership
+	/// in one rewind. The caller must discard this extension and its child batch;
+	/// derived indexes are rebuilt only after the validated journal is applied.
+	pub(crate) fn rewind_for_local_repair(
+		&mut self,
+		header: &BlockHeader,
+		batch: &Batch<'_>,
+		progress: Option<&mut dyn FnMut(u64, u64) -> Result<(), Error>>,
+	) -> Result<(), Error> {
+		self.rewind_impl(header, batch, progress, true)
+	}
+
+	fn rewind_impl(
+		&mut self,
+		header: &BlockHeader,
+		batch: &Batch<'_>,
 		mut progress: Option<&mut dyn FnMut(u64, u64) -> Result<(), Error>>,
+		local_repair_preview: bool,
 	) -> Result<(), Error> {
 		let header_hash = header.hash(self.context_id)?;
 		let head_hash = self.head.hash(self.context_id)?;
@@ -3954,7 +3977,18 @@ impl<'a> Extension<'a> {
 			progress(0, rewind_total)?;
 		}
 
-		if rewind_plans.is_empty() {
+		if local_repair_preview {
+			let spent_pos: Vec<u64> = rewind_plans
+				.iter()
+				.flat_map(|plan| plan.spent_outputs.iter())
+				.map(|output| output.position.pos)
+				.filter(|pos| *pos <= header.output_mmr_size)
+				.collect();
+			self.rewind_mmrs_to_pos(header.output_mmr_size, header.kernel_mmr_size, &spent_pos)?;
+			if let Some(ref mut progress) = progress {
+				progress(rewind_total, rewind_total)?;
+			}
+		} else if rewind_plans.is_empty() {
 			// Nothing to rewind but we do want to truncate the MMRs at header for consistency.
 			// An empty restore bitmap cannot recover older leaves removed by an interrupted,
 			// uncommitted extension. Recovery callers must authenticate the resulting leaf

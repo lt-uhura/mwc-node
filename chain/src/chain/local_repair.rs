@@ -125,7 +125,6 @@ pub(super) fn has_pending(root: &Path) -> bool {
 fn checksum(bytes: &[u8]) -> String {
 	mwc_crates::hex::encode(mwc_crates::blake2_rfc::blake2b::blake2b(32, &[], bytes).as_bytes())
 }
-#[cfg(test)]
 fn publish(root: &Path, journal: &Journal) -> Result<(), Error> {
 	let bytes = mwc_crates::serde_json::to_vec(journal).map_err(|e| failure(e.to_string()))?;
 	if bytes.len() as u64 > MAX_JOURNAL_BYTES {
@@ -347,6 +346,7 @@ pub(super) fn resume_pending(
 		return Err(Error::Stopped);
 	}
 	let journal = load(root)?;
+	crate::validation::reset(context_id);
 	apply(
 		root,
 		context_id,
@@ -411,6 +411,480 @@ pub(super) fn resume_pending(
 	fs::remove_file(root.join(JOURNAL)).map_err(io)?;
 	sync_parent(&root.join(JOURNAL))?;
 	Ok(())
+}
+
+fn load_header_at_height(
+	context_id: u32,
+	header_pmmr: &txhashset::PMMRHandle<BlockHeader>,
+	batch: &store::Batch<'_>,
+	height: u64,
+) -> Result<BlockHeader, Error> {
+	let hash = header_pmmr.get_header_hash_by_height(height)?;
+	let header = batch
+		.get_block_header(&hash)
+		.map_err(|e| Error::StoreErr(e, format!("load header at height {}", height)))?;
+	let actual = header.hash(context_id)?;
+	if actual != hash || header.height != height {
+		return Err(Error::InvalidPersistedChainState(format!(
+			"header at height {} hash mismatch: expected {}, loaded {} at {}",
+			height, hash, actual, header.height
+		)));
+	}
+	Ok(header)
+}
+
+fn pmmr_matches_header(txhashset: &txhashset::TxHashSet, header: &BlockHeader) -> bool {
+	txhashset.output_mmr_size() == header.output_mmr_size
+		&& txhashset.kernel_mmr_size() == header.kernel_mmr_size
+		&& txhashset.rangeproof_mmr_size() == header.output_mmr_size
+}
+
+/// iOS startup repair is limited to a stored head ahead of physically shorter
+/// PMMRs, or an authenticated same-height selector repair. Intact competing
+/// forks and other root-only inconsistencies remain under upstream recovery.
+pub(super) fn repair_if_needed(
+	secp: &Secp256k1,
+	context_id: u32,
+	db_root: &str,
+	genesis: &Block,
+	verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
+	invalid_blocks: &HashSet<Hash>,
+	status: Option<Arc<SyncState>>,
+	stop: Option<Arc<StopState>>,
+) -> Result<(), Error> {
+	let root = Path::new(db_root);
+	if !root.join("lmdb").is_dir() {
+		return Ok(());
+	}
+	if stop.as_ref().is_some_and(|s| s.is_stopped()) {
+		return Err(Error::Stopped);
+	}
+	{
+		let store = Arc::new(ChainStore::new(context_id, db_root)?);
+		// Never steal authority from upstream's durable operation marker.
+		if store.pending_chain_operation()?.is_some() {
+			return Ok(());
+		}
+		let head = match store.head() {
+			Ok(head) => head,
+			Err(NotFoundErr(_)) => return Ok(()),
+			Err(e) => return Err(e.into()),
+		};
+		let batch = store.batch_read()?;
+		let (header, _) = canonical_tip_header("mobile repair HEAD", &head, &batch)?;
+		authenticate_persisted_header_for_recovery(context_id, &genesis.header, &header, verifier)?;
+		if store.get_block_header(&genesis.hash(context_id)?)? != genesis.header {
+			return Err(failure(
+				"mobile repair genesis does not match stored genesis",
+			));
+		}
+		let mut trees = TxHashSet::open(db_root.to_owned(), store.clone(), None, secp)?;
+		if pmmr_matches_header(&trees, &header) && trees.roots()?.validate(&header).is_ok() {
+			return Ok(());
+		}
+		drop(batch);
+		if root.join("local_checkpoint.conflict").exists() {
+			return Err(failure("local checkpoint policy is paused"));
+		}
+		if adopt_same_height(
+			secp,
+			context_id,
+			root,
+			genesis,
+			verifier,
+			invalid_blocks,
+			&store,
+			&mut trees,
+			&header,
+			status.clone(),
+			stop.clone(),
+		)? {
+			return Ok(());
+		}
+		if trees.output_mmr_size() >= header.output_mmr_size
+			&& trees.rangeproof_mmr_size() >= header.output_mmr_size
+			&& trees.kernel_mmr_size() >= header.kernel_mmr_size
+		{
+			return Ok(());
+		}
+	}
+	if root.join("local_checkpoint.conflict").exists() {
+		return Err(failure("local checkpoint policy is paused"));
+	}
+	let plan = prepare(
+		secp,
+		context_id,
+		db_root,
+		genesis,
+		verifier,
+		invalid_blocks.clone(),
+		status.clone(),
+		stop.clone(),
+	)?;
+	if stop.as_ref().is_some_and(|s| s.is_stopped()) {
+		return Err(Error::Stopped);
+	}
+	publish(root, &plan)?;
+	resume_pending(
+		secp,
+		context_id,
+		db_root,
+		genesis,
+		verifier,
+		invalid_blocks,
+		status,
+		stop,
+	)
+}
+
+fn adopt_same_height(
+	secp: &Secp256k1,
+	context_id: u32,
+	root: &Path,
+	genesis: &Block,
+	verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
+	invalid_blocks: &HashSet<Hash>,
+	store: &ChainStore,
+	trees: &mut TxHashSet,
+	body: &BlockHeader,
+	status: Option<Arc<SyncState>>,
+	stop: Option<Arc<StopState>>,
+) -> Result<bool, Error> {
+	let mut batch = store.batch_write()?;
+	let (mut selected, _) =
+		canonical_tip_header("mobile repair HEADER_HEAD", &batch.header_head()?, &batch)?;
+	if selected.height < body.height || selected.total_difficulty() < body.total_difficulty() {
+		return Ok(false);
+	}
+	let mut visited = HashSet::new();
+	while selected.height > body.height {
+		if stop.as_ref().is_some_and(|s| s.is_stopped()) {
+			return Err(Error::Stopped);
+		}
+		authenticate_persisted_header_for_recovery(
+			context_id,
+			&genesis.header,
+			&selected,
+			verifier,
+		)?;
+		selected = crate::checked_previous_header(
+			context_id,
+			&selected,
+			&mut visited,
+			"same-height selected ancestry",
+			|h| batch.get_block_header(h),
+		)?;
+	}
+	if selected.hash(context_id)? == body.hash(context_id)?
+		|| !pmmr_matches_header(trees, &selected)
+		|| trees.roots()?.validate(&selected).is_err()
+	{
+		return Ok(false);
+	}
+	authenticate_persisted_header_for_recovery(context_id, &genesis.header, &selected, verifier)?;
+	crate::checked_block_for_header(context_id, &selected, "same-height mobile repair", |h| {
+		batch.get_block(h)
+	})?;
+	batch.validate_checkpoint_header(&selected)?;
+	let mut cursor = selected.clone();
+	let mut visited = HashSet::new();
+	while !invalid_blocks.is_empty() {
+		if stop.as_ref().is_some_and(|s| s.is_stopped()) {
+			return Err(Error::Stopped);
+		}
+		if invalid_blocks.contains(&cursor.hash(context_id)?) {
+			return Err(failure("same-height repair includes a rejected block"));
+		}
+		if cursor.height == 0 {
+			break;
+		}
+		cursor = crate::checked_previous_header(
+			context_id,
+			&cursor,
+			&mut visited,
+			"same-height rejected ancestry",
+			|h| batch.get_block_header(h),
+		)?;
+	}
+	let mut headers = PMMRHandle::new(
+		root.join("header/header_head"),
+		false,
+		ProtocolVersion(1),
+		context_id,
+		None,
+		VariableSizeMetadataValidation::Full,
+	)?;
+	let target = Tip::try_from_header(&selected)?;
+	crate::validation::reset(context_id);
+	let validated =
+		txhashset::extending_with_head(&mut headers, trees, &mut batch, target, |ext, child| {
+			ext.extension.force_rollback();
+			// Roots alone do not authenticate spent membership. Require the existing
+			// complete index to agree bidirectionally before accepting the selector.
+			ext.extension.validate_output_pos_index(child, &selected)?;
+			ext.extension
+				.validate(&genesis.header, false, status, &selected, stop, secp)
+		});
+	crate::validation::reset(context_id);
+	let sums = validated?;
+	batch.save_body_head(&target)?;
+	batch.set_kernel_pos_index_complete(false)?;
+	batch.set_spent_commitment_record_index_complete(false)?;
+	if let Some((utxo, kernels)) = sums {
+		batch.save_block_sums(&target.last_block_h, BlockSums::new(utxo, kernels))?;
+	}
+	batch.commit()?;
+	Ok(true)
+}
+
+fn prepare(
+	secp: &Secp256k1,
+	context_id: u32,
+	root: &str,
+	genesis: &Block,
+	verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
+	invalid_blocks: HashSet<Hash>,
+	status: Option<Arc<SyncState>>,
+	stop: Option<Arc<StopState>>,
+) -> Result<Journal, Error> {
+	let store = Arc::new(ChainStore::new(context_id, root)?);
+	// Existing operation-journal recovery has its own authority. Do not turn
+	// failures of that recovery into speculative legacy-state repair.
+	if store.pending_chain_operation()?.is_some() {
+		return Err(failure(
+			"local ancestor repair cannot bypass a pending chain operation",
+		));
+	}
+	let mut trees = TxHashSet::open(root.to_owned(), store.clone(), None, secp)?;
+	let mut headers = PMMRHandle::new(
+		Path::new(root).join("header/header_head"),
+		false,
+		ProtocolVersion(1),
+		context_id,
+		None,
+		VariableSizeMetadataValidation::Full,
+	)?;
+	Chain::migrate_spent_index(&store, &trees, stop.clone())?;
+	Chain::init_spent_commitment_index(&store, stop.clone())?;
+	let batch = store.batch_read()?;
+	let (body, body_tip) = canonical_tip_header("repair HEAD", &batch.head()?, &batch)?;
+	let (best, _) = canonical_tip_header("repair HEADER_HEAD", &batch.header_head()?, &batch)?;
+	if best.total_difficulty() < body.total_difficulty() {
+		return Err(failure(
+			"selected header branch has less accumulated work than the stored body branch",
+		));
+	}
+	drop(batch);
+	reconcile_header_pmmr_to_header(
+		&genesis.header,
+		&store,
+		&mut headers,
+		&best,
+		verifier,
+		stop.clone(),
+	)?;
+	let batch = store.batch_read()?;
+	let selected =
+		load_header_at_height(context_id, &headers, &batch, body.height.min(best.height))?;
+	let selected_tip = Tip::try_from_header(&selected)?;
+	let mut ancestor = body.clone();
+	let floor = body
+		.height
+		.saturating_sub(u64::from(global::cut_through_horizon(context_id)))
+		.max(batch.tail()?.height)
+		.max(1);
+	loop {
+		if stop.as_ref().is_some_and(|s| s.is_stopped()) {
+			return Err(Error::Stopped);
+		}
+		if ancestor.height <= selected.height
+			&& load_header_at_height(context_id, &headers, &batch, ancestor.height)?
+				.hash(context_id)?
+				== ancestor.hash(context_id)?
+		{
+			break;
+		}
+		if ancestor.height <= floor {
+			return Err(failure("no retained common ancestor for local repair"));
+		}
+		ancestor = crate::checked_previous_header(
+			context_id,
+			&ancestor,
+			&mut HashSet::new(),
+			"repair ancestor",
+			|h| batch.get_block_header(h),
+		)?;
+	}
+	// Always rewind at least one block. The exact-tip authentication path in
+	// normal startup already handles valid state with only an incorrect selector.
+	if ancestor.height == body.height {
+		if ancestor.height <= floor {
+			return Err(failure("no retained ancestor below inconsistent head"));
+		}
+		ancestor = crate::checked_previous_header(
+			context_id,
+			&ancestor,
+			&mut HashSet::new(),
+			"repair ancestor",
+			|h| batch.get_block_header(h),
+		)?;
+	}
+	drop(batch);
+	let mut lookback_step = 1u64;
+	let (repaired, files) = loop {
+		if stop.as_ref().is_some_and(|s| s.is_stopped()) {
+			return Err(Error::Stopped);
+		}
+		let mut accepted = None;
+		for start in [body_tip, selected_tip] {
+			let mut batch = store.batch_write()?;
+			crate::validation::reset(context_id);
+			let attempt = txhashset::preview_rewind(
+				&mut headers,
+				&mut trees,
+				&mut batch,
+				start,
+				|ext, child| {
+					authenticate_persisted_header_for_recovery(
+						context_id,
+						&genesis.header,
+						&ancestor,
+						verifier,
+					)?;
+					let mut cursor = crate::checked_header_by_hash(
+						context_id,
+						&start.last_block_h,
+						"repair start",
+						|h| child.get_block_header(h),
+					)?;
+					let mut visited = HashSet::new();
+					while cursor.height > ancestor.height {
+						if stop.as_ref().is_some_and(|s| s.is_stopped()) {
+							return Err(Error::Stopped);
+						}
+						authenticate_persisted_header_for_recovery(
+							context_id,
+							&genesis.header,
+							&cursor,
+							verifier,
+						)?;
+						cursor = crate::checked_previous_header(
+							context_id,
+							&cursor,
+							&mut visited,
+							"repair undo ancestry",
+							|h| child.get_block_header(h),
+						)?;
+					}
+					if cursor != ancestor {
+						return Err(failure("repair undo branch does not reach ancestor"));
+					}
+					let mut progress = |_: u64, _: u64| {
+						if stop.as_ref().is_some_and(|s| s.is_stopped()) {
+							Err(Error::Stopped)
+						} else {
+							Ok(())
+						}
+					};
+					ext.rewind_for_local_repair(&ancestor, child, Some(&mut progress))?;
+					// Full cryptographic state validation is independent of the
+					// possibly incomplete legacy output-position cache.
+					let sums = ext.validate(
+						&genesis.header,
+						false,
+						status.clone(),
+						&ancestor,
+						stop.clone(),
+						secp,
+					)?;
+					let _ = sums;
+					child.validate_checkpoint_header(&ancestor)?;
+					let mut check = ancestor.clone();
+					while !invalid_blocks.is_empty() {
+						if invalid_blocks.contains(&check.hash(context_id)?) {
+							return Err(failure("rewind ancestor includes a rejected block"));
+						}
+						if check.height == 0 {
+							break;
+						}
+						check = crate::checked_previous_header(
+							context_id,
+							&check,
+							&mut HashSet::new(),
+							"repair rejected ancestry",
+							|h| child.get_block_header(h),
+						)?;
+					}
+					Ok(())
+				},
+			);
+			// Preview discarded its PMMR state; its validation cache must not escape.
+			crate::validation::reset(context_id);
+			match attempt {
+				Ok(((), files)) => {
+					accepted = Some(files);
+					break;
+				}
+				Err(Error::Stopped) => return Err(Error::Stopped),
+				// A failed discard leaves uncertain backend state. Never
+				// attempt another candidate against uncertain backend state.
+				Err(e) if e.requires_chain_recovery() => return Err(e),
+				Err(e) => warn!(
+					"Local repair candidate {} from {} rejected: {}",
+					ancestor.height, start.last_block_h, e
+				),
+			}
+		}
+		if let Some(files) = accepted {
+			break (ancestor, files);
+		}
+		if ancestor.height <= floor {
+			return Err(failure(
+				"no ancestor authenticated; original chain data preserved",
+			));
+		}
+		// Exponential fallback bounds repeated full-state validation on a
+		// phone while still reaching the retained rewind horizon. The first
+		// candidate remains the closest common ancestor.
+		let steps = lookback_step.min(ancestor.height - floor);
+		let batch = store.batch_read()?;
+		let mut visited = HashSet::new();
+		for _ in 0..steps {
+			if stop.as_ref().is_some_and(|s| s.is_stopped()) {
+				return Err(Error::Stopped);
+			}
+			ancestor = crate::checked_previous_header(
+				context_id,
+				&ancestor,
+				&mut visited,
+				"repair earlier ancestor",
+				|h| batch.get_block_header(h),
+			)?;
+		}
+		lookback_step = lookback_step.saturating_mul(2);
+	};
+	let mut changes = Vec::new();
+	for (path, length, bytes) in files {
+		let relative = path
+			.strip_prefix(root)
+			.map_err(|_| failure("rewind file outside chain directory"))?;
+		changes.push((
+			relative
+				.to_str()
+				.ok_or_else(|| failure("invalid rewind path"))?
+				.to_owned(),
+			length,
+			bytes,
+		));
+	}
+	Ok(Journal(
+		1,
+		genesis.hash(context_id)?.to_hex(),
+		body_tip.last_block_h.to_hex(),
+		repaired.hash(context_id)?.to_hex(),
+		best.hash(context_id)?.to_hex(),
+		changes,
+	))
 }
 
 #[cfg(test)]
@@ -522,6 +996,310 @@ mod tests {
 		chain.validate(&secp, false).unwrap();
 		drop(chain);
 		assert_eq!(open(&root, &genesis).unwrap().head().unwrap(), expected);
+	}
+
+	#[test]
+	fn ancestor_selection_restores_interrupted_spend_then_replays() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		global::set_local_nrd_enabled(false);
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let root = dir.path().join("chain");
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let keys = ExtKeychain::from_seed(&secp, &[43; 32], false).unwrap();
+		let genesis = genesis_block(&mut secp, &keys);
+		let chain = open(&root, &genesis).unwrap();
+		for _ in 0..3 {
+			add(&chain, &mut secp, &keys, &[]);
+		}
+		let ancestor = chain.head_header().unwrap();
+		let coinbase = ExtKeychain::derive_key_id(1, 101, 0, 0, 0).unwrap();
+		let receive = ExtKeychain::derive_key_id(3, 0, 0, 500, 0).unwrap();
+		let proof = libtx::ProofBuilder::new(&secp, &keys).unwrap();
+		let tx = build::transaction(
+			0,
+			&mut secp,
+			KernelFeatures::Plain {
+				fee: 20000u32.try_into().unwrap(),
+			},
+			&[
+				build::feature_input(
+					consensus::MWC_FIRST_GROUP_REWARD,
+					mwc_core::core::OutputFeatures::Coinbase,
+					coinbase,
+				),
+				build::height_tagged_output(consensus::MWC_FIRST_GROUP_REWARD - 20000, receive, 4),
+			],
+			&keys,
+			&proof,
+		)
+		.unwrap();
+		let spent_block = add(&chain, &mut secp, &keys, &[tx]);
+
+		let expected = chain.head().unwrap();
+		let (_, _, journal) = plan_for_chain(&chain, &root, ancestor.height);
+		drop(chain);
+		shorten_without_membership_or_head(&root, &journal);
+		repair_if_needed(
+			&secp,
+			0,
+			root.to_str().unwrap(),
+			&genesis,
+			pow::verify_size,
+			&HashSet::new(),
+			None,
+			None,
+		)
+		.unwrap();
+		let chain = open(&root, &genesis).unwrap();
+		assert_eq!(chain.head().unwrap().height, ancestor.height);
+		chain.validate(&secp, false).unwrap();
+		chain
+			.process_block(&mut secp, spent_block, Options::NONE, HashSet::new())
+			.unwrap();
+		assert_eq!(chain.head().unwrap(), expected);
+		chain.validate(&secp, false).unwrap();
+		drop(chain);
+		assert_eq!(open(&root, &genesis).unwrap().head().unwrap(), expected);
+	}
+
+	fn shorten_without_membership_or_head(root: &Path, journal: &Journal) {
+		for (name, length, bytes) in &journal.5 {
+			if bytes.is_none() {
+				fs::OpenOptions::new()
+					.write(true)
+					.open(root.join(name))
+					.unwrap()
+					.set_len(*length)
+					.unwrap();
+			}
+		}
+	}
+	#[test]
+	fn ancestor_selection_uses_validated_lower_ancestor_and_reopens() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let root = dir.path().join("chain");
+		let (genesis, original, journal) = fixture(&root);
+		shorten_without_membership_or_head(&root, &journal);
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		repair_if_needed(
+			&secp,
+			0,
+			root.to_str().unwrap(),
+			&genesis,
+			pow::verify_size,
+			&HashSet::new(),
+			None,
+			None,
+		)
+		.unwrap();
+		assert!(!has_pending(&root));
+		let chain = open(&root, &genesis).unwrap();
+		assert_eq!(chain.head().unwrap().height, 2);
+		assert_eq!(chain.header_head().unwrap(), original);
+		chain.validate(&secp, false).unwrap();
+	}
+	#[test]
+	fn ancestor_selection_preserves_healthy_chain_and_upstream_recovery_authority() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let root = dir.path().join("chain");
+		let (genesis, original, journal) = fixture(&root);
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let before = snapshot(&root, &journal);
+		repair_if_needed(
+			&secp,
+			0,
+			root.to_str().unwrap(),
+			&genesis,
+			pow::verify_size,
+			&HashSet::new(),
+			None,
+			None,
+		)
+		.unwrap();
+		assert_eq!(snapshot(&root, &journal), before);
+		assert_eq!(open(&root, &genesis).unwrap().head().unwrap(), original);
+		shorten_without_membership_or_head(&root, &journal);
+		let shortened = snapshot(&root, &journal);
+		{
+			let store = ChainStore::new(0, root.to_str().unwrap()).unwrap();
+			store
+				.set_pending_chain_operation(&PendingChainOperation::ResetToGenesis)
+				.unwrap();
+		}
+		repair_if_needed(
+			&secp,
+			0,
+			root.to_str().unwrap(),
+			&genesis,
+			pow::verify_size,
+			&HashSet::new(),
+			None,
+			None,
+		)
+		.unwrap();
+		assert!(!has_pending(&root));
+		assert_eq!(snapshot(&root, &journal), shortened);
+	}
+	#[test]
+	fn ancestor_selection_cancelled_or_unrecoverable_state_preserves_head() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let root = dir.path().join("chain");
+		let (genesis, original, journal) = fixture(&root);
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		shorten_without_membership_or_head(&root, &journal);
+		let before = snapshot(&root, &journal);
+		let stop = Arc::new(StopState::new());
+		stop.stop();
+		assert!(matches!(
+			repair_if_needed(
+				&secp,
+				0,
+				root.to_str().unwrap(),
+				&genesis,
+				pow::verify_size,
+				&HashSet::new(),
+				None,
+				Some(stop)
+			),
+			Err(Error::Stopped)
+		));
+		assert_eq!(snapshot(&root, &journal), before);
+		// No retained authenticated ancestor can fit a zero-length output tree.
+		fs::OpenOptions::new()
+			.write(true)
+			.open(root.join("txhashset/output/pmmr_hash.bin"))
+			.unwrap()
+			.set_len(0)
+			.unwrap();
+		let damaged = snapshot(&root, &journal);
+		assert!(repair_if_needed(
+			&secp,
+			0,
+			root.to_str().unwrap(),
+			&genesis,
+			pow::verify_size,
+			&HashSet::new(),
+			None,
+			None
+		)
+		.is_err());
+		assert!(!has_pending(&root));
+		assert_eq!(snapshot(&root, &journal), damaged);
+		assert_eq!(
+			ChainStore::new(0, root.to_str().unwrap())
+				.unwrap()
+				.head()
+				.unwrap(),
+			original
+		);
+	}
+	#[test]
+	fn pending_journal_does_not_reuse_pre_rewind_validation_cache() {
+		use mwc_crates::croaring::{Bitmap, Portable};
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let root = dir.path().join("chain");
+		let (genesis, _, mut journal) = fixture(&root);
+		crate::validation::reset(0);
+		crate::validation::mark_done(0, |v| &mut v.kernel_sums);
+		assert!(crate::validation::get(0).kernel_sums);
+		for (name, length, bytes) in &mut journal.5 {
+			if name.ends_with("pmmr_leaf.bin") {
+				let empty = Bitmap::new().serialize::<Portable>();
+				*length = empty.len() as u64;
+				*bytes = Some(empty);
+			}
+		}
+		publish(&root, &journal).unwrap();
+		assert!(open(&root, &genesis).is_err());
+		assert!(has_pending(&root));
+		assert!(!crate::validation::get(0).kernel_sums);
+	}
+
+	#[test]
+	fn same_height_selector_repair_authenticates_membership_and_preserves_intact_forks() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		global::set_local_nrd_enabled(false);
+		for mode in 0..5 {
+			let dir = mwc_crates::tempfile::tempdir().unwrap();
+			let root = dir.path().join("chain");
+			let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+			let keys = ExtKeychain::from_seed(&secp, &[43; 32], false).unwrap();
+			let genesis = genesis_block(&mut secp, &keys);
+			let chain = open(&root, &genesis).unwrap();
+			add(&chain, &mut secp, &keys, &[]);
+			add(&chain, &mut secp, &keys, &[]);
+			let parent = chain.head_header().unwrap();
+			add(&chain, &mut secp, &keys, &[]);
+			let a = chain.head().unwrap();
+			chain
+				.reset_chain_head(&secp, &parent, crate::types::ChainHeadReset::Both)
+				.unwrap();
+			let other = ExtKeychain::from_seed(&secp, &[44; 32], false).unwrap();
+			let block_b = add(&chain, &mut secp, &other, &[]);
+			let b = chain.head().unwrap();
+			assert_ne!(a.last_block_h, b.last_block_h);
+			{
+				let batch = chain.store.batch_write().unwrap();
+				if mode == 2 {
+					// Intact B state with competing A headers must stay on B.
+					batch.save_header_head(&a).unwrap();
+				} else {
+					// Selector A is stale; authenticated PMMRs and index describe B.
+					batch.save_body_head(&a).unwrap();
+				}
+				if mode == 1 {
+					batch
+						.delete_output_pos_height(&block_b.outputs()[0].commitment())
+						.unwrap();
+				}
+				batch.commit().unwrap();
+			}
+			drop(chain);
+			if mode == 3 {
+				fs::write(root.join("local_checkpoint.conflict"), b"paused").unwrap();
+			}
+			let rejected = if mode == 4 {
+				HashSet::from([b.last_block_h])
+			} else {
+				HashSet::new()
+			};
+			let hash_file = root.join("txhashset/output/pmmr_hash.bin");
+			let before = fs::read(&hash_file).unwrap();
+			let result = repair_if_needed(
+				&secp,
+				0,
+				root.to_str().unwrap(),
+				&genesis,
+				pow::verify_size,
+				&rejected,
+				None,
+				None,
+			);
+			assert_eq!(fs::read(hash_file).unwrap(), before);
+			assert!(!has_pending(&root));
+			if matches!(mode, 1 | 3 | 4) {
+				assert!(result.is_err());
+				assert_eq!(
+					ChainStore::new(0, root.to_str().unwrap())
+						.unwrap()
+						.head()
+						.unwrap(),
+					a
+				);
+			} else {
+				result.unwrap();
+				assert_eq!(
+					ChainStore::new(0, root.to_str().unwrap())
+						.unwrap()
+						.head()
+						.unwrap(),
+					b
+				);
+				if mode == 0 {
+					assert_eq!(open(&root, &genesis).unwrap().head().unwrap(), b);
+				}
+			}
+		}
 	}
 
 	fn fixture(root: &Path) -> (Block, Tip, Journal) {

@@ -912,6 +912,18 @@ impl Chain {
 			sync_state.clone(),
 			stop_state.clone(),
 		)?;
+		if cfg!(target_os = "ios") {
+			local_repair::repair_if_needed(
+				secp,
+				context_id,
+				&db_root,
+				&genesis,
+				pow_verifier,
+				&invalid_blocks,
+				sync_state.clone(),
+				stop_state.clone(),
+			)?;
+		}
 		if skip_start_blockchain_validation {
 			warn!("init: skipping startup blockchain data validation");
 		} else {

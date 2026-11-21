@@ -1302,6 +1302,139 @@ mod tests {
 		}
 	}
 
+	fn compacted_fixture(root: &Path) -> (Block, Tip, Journal) {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		global::set_local_nrd_enabled(false);
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let keys = ExtKeychain::from_seed(&secp, &[43; 32], false).unwrap();
+		let genesis = genesis_block(&mut secp, &keys);
+		let chain = open_mode(root, &genesis, false).unwrap();
+		for _ in 0..3 {
+			add(&chain, &mut secp, &keys, &[]);
+		}
+		let coinbase = ExtKeychain::derive_key_id(1, 101, 0, 0, 0).unwrap();
+		let receive = ExtKeychain::derive_key_id(3, 0, 0, 500, 0).unwrap();
+		let proof = libtx::ProofBuilder::new(&secp, &keys).unwrap();
+		let tx = build::transaction(
+			0,
+			&mut secp,
+			KernelFeatures::Plain {
+				fee: 20000u32.try_into().unwrap(),
+			},
+			&[
+				build::feature_input(
+					consensus::MWC_FIRST_GROUP_REWARD,
+					mwc_core::core::OutputFeatures::Coinbase,
+					coinbase,
+				),
+				build::height_tagged_output(consensus::MWC_FIRST_GROUP_REWARD - 20000, receive, 4),
+			],
+			&keys,
+			&proof,
+		)
+		.unwrap();
+		let _spent_block = add(&chain, &mut secp, &keys, &[tx]);
+		while chain.head().unwrap().height < 78 {
+			add(&chain, &mut secp, &keys, &[]);
+		}
+		{
+			let batch = chain.store.batch_write().unwrap();
+			batch
+				.save_body_tail(&Tip::try_from_header(&genesis.header).unwrap())
+				.unwrap();
+			batch.commit().unwrap();
+		}
+		assert!(chain.compact_eligibility().unwrap().0);
+		chain.compact(None, Arc::new(StopState::new())).unwrap();
+		assert_eq!(chain.store.tail().unwrap().height, 8);
+		let old = chain.get_header_by_height(4).unwrap().hash(0).unwrap();
+		assert!(
+			!chain.block_exists(&old).unwrap(),
+			"compaction must remove historical bodies"
+		);
+		chain.validate(&secp, false).unwrap();
+		plan_for_chain(&chain, root, 77)
+	}
+
+	#[test]
+	fn compacted_database_repairs_recent_short_tree_and_replays() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let root = dir.path().join("chain");
+		let (genesis, original, journal) = compacted_fixture(&root);
+		let prune = fs::read(root.join("txhashset/output/pmmr_prun.bin")).unwrap();
+		shorten_without_membership_or_head(&root, &journal);
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		repair_if_needed(
+			&secp,
+			0,
+			root.to_str().unwrap(),
+			&genesis,
+			pow::verify_size,
+			&HashSet::new(),
+			None,
+			None,
+		)
+		.unwrap();
+		let chain = open_mode(&root, &genesis, false).unwrap();
+		assert_eq!(chain.head().unwrap().height, 77);
+		assert_eq!(chain.store.tail().unwrap().height, 8);
+		assert_eq!(
+			fs::read(root.join("txhashset/output/pmmr_prun.bin")).unwrap(),
+			prune
+		);
+		chain.validate(&secp, false).unwrap();
+		let mut secp = secp;
+		let block = chain
+			.get_block_for_header(&chain.get_header_by_height(78).unwrap())
+			.unwrap();
+		chain
+			.process_block(&mut secp, block, Options::NONE, HashSet::new())
+			.unwrap();
+		assert_eq!(chain.head().unwrap(), original);
+		chain.validate(&secp, false).unwrap();
+		drop(chain);
+		assert_eq!(
+			open_mode(&root, &genesis, false).unwrap().head().unwrap(),
+			original
+		);
+	}
+
+	#[test]
+	fn compacted_database_missing_undo_refuses_repair_without_mutating_trees() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let root = dir.path().join("chain");
+		let (genesis, original, journal) = compacted_fixture(&root);
+		{
+			let store = ChainStore::new(0, root.to_str().unwrap()).unwrap();
+			let batch = store.batch_write().unwrap();
+			batch.delete_block(&original.last_block_h).unwrap();
+			batch.commit().unwrap();
+		}
+		shorten_without_membership_or_head(&root, &journal);
+		let before = snapshot(&root, &journal);
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		assert!(repair_if_needed(
+			&secp,
+			0,
+			root.to_str().unwrap(),
+			&genesis,
+			pow::verify_size,
+			&HashSet::new(),
+			None,
+			None
+		)
+		.is_err());
+		assert!(!has_pending(&root));
+		assert_eq!(snapshot(&root, &journal), before);
+		assert_eq!(
+			ChainStore::new(0, root.to_str().unwrap())
+				.unwrap()
+				.head()
+				.unwrap(),
+			original
+		);
+	}
+
 	fn fixture(root: &Path) -> (Block, Tip, Journal) {
 		let chain = crate::tests::chain_test_helper::mine_chain(root.to_str().unwrap(), 5);
 		plan_for_chain(&chain, root, 2)
@@ -1347,6 +1480,9 @@ mod tests {
 		(genesis, original, plan)
 	}
 	fn open(root: &Path, genesis: &Block) -> Result<Chain, Error> {
+		open_mode(root, genesis, true)
+	}
+	fn open_mode(root: &Path, genesis: &Block, archive: bool) -> Result<Chain, Error> {
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		Chain::init(
 			&secp,
@@ -1355,7 +1491,7 @@ mod tests {
 			Arc::new(crate::types::NoopAdapter {}),
 			genesis.clone(),
 			pow::verify_size,
-			true,
+			archive,
 			HashSet::new(),
 			None,
 			None,

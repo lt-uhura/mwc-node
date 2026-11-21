@@ -210,10 +210,24 @@ impl PibdParams {
 	/// Bounded receive inbox. iOS retains one extra slot beyond its request window.
 	/// Upstream 7.2 queues responses here instead of the old orphan buffer.
 	pub fn get_blocks_inbox_limit(&self) -> usize {
+		self.get_blocks_inbox_limit_for_tasks(self.get_blocks_request_limit(None))
+	}
+
+	/// Preserve the mobile cap when the scheduler refreshes its adaptive window.
+	pub fn get_blocks_inbox_limit_for_tasks(&self, task_limit: usize) -> usize {
 		match self.mobile_body_request_limit {
 			Some(limit) => limit.saturating_add(1),
-			None => self.get_blocks_request_limit(None).saturating_mul(2),
+			None => task_limit.saturating_mul(2),
 		}
+	}
+
+	/// Exercise the mobile scheduler policy on host test fixtures.
+	#[cfg(feature = "test-support")]
+	pub fn with_mobile_window_for_test(window: usize) -> Self {
+		assert!([7, 14, 21].contains(&window));
+		let mut params = Self::new();
+		params.mobile_body_request_limit = Some(window);
+		params
 	}
 
 	/// Number of simultaneous requests for segments we should make per available peer. Note this is currently
@@ -321,7 +335,7 @@ impl PibdParams {
 
 #[cfg(test)]
 mod tests {
-	use super::{PIBD_REQUESTS_TIMEOUT_SECS, PibdParams, mobile_body_request_limit};
+	use super::{mobile_body_request_limit, PibdParams, PIBD_REQUESTS_TIMEOUT_SECS};
 	use mwc_crates::num_cpus;
 	use mwc_crates::sysinfo::{MemoryRefreshKind, RefreshKind, System};
 	use std::time::{Duration, Instant};
@@ -361,6 +375,7 @@ mod tests {
 			for latency in [None, Some(0), Some(500), Some(30_000)] {
 				assert_eq!(params.get_blocks_request_limit(latency), 21);
 				assert_eq!(params.get_blocks_inbox_limit(), 22);
+				assert_eq!(params.get_blocks_inbox_limit_for_tasks(21), 22);
 			}
 		}
 		for (value, expected) in [("7", 7), ("14", 14)] {
@@ -375,6 +390,12 @@ mod tests {
 		let mut params = PibdParams::new();
 		params.mobile_body_request_limit = mobile_body_request_limit(false, Some("21"));
 		assert_eq!(params.mobile_body_request_limit, None);
+		for task_limit in [0, 1, 21, 128] {
+			assert_eq!(
+				params.get_blocks_inbox_limit_for_tasks(task_limit),
+				task_limit * 2
+			);
+		}
 		assert_eq!(
 			params.get_blocks_inbox_limit(),
 			params.get_blocks_request_limit(None) * 2

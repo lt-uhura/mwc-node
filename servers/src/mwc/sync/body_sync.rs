@@ -276,7 +276,7 @@ impl BodySync {
 		let limit = self.get_task_num_limit(download);
 		// Cache the allowed window, not its current occupancy (which may be zero).
 		// A lower limit never discards replies already queued.
-		self.inbox.lock().capacity = limit.saturating_mul(2);
+		self.inbox.lock().capacity = self.pibd_params.get_blocks_inbox_limit_for_tasks(limit);
 		let tasks = &mut download.tasks;
 		// A smaller limit stops refilling; existing requests and buffered blocks
 		// stay until applied, answered or expired. Obsolete requests still consume space.
@@ -1137,7 +1137,9 @@ mod tests {
 		let capacity = f.body.inbox.lock().capacity;
 		assert_eq!(
 			capacity,
-			2 * f.body.get_task_num_limit(&f.body.download.lock())
+			f.body.pibd_params.get_blocks_inbox_limit_for_tasks(
+				f.body.get_task_num_limit(&f.body.download.lock())
+			)
 		);
 		assert!(capacity > 2 * f.body.download.lock().tasks.len());
 		for _ in 0..capacity {
@@ -1168,6 +1170,28 @@ mod tests {
 		assert_eq!(messages.try_iter().count(), 1);
 		assert_eq!(f.requests_num(), 1);
 		assert!(!f.peers.is_banned(&peer.info.addr).unwrap());
+	}
+
+	#[test]
+	fn mobile_inbox_cap_survives_scheduling_and_rejects_overflow() {
+		for (index, window) in [7, 14, 21].into_iter().enumerate() {
+			let mut f = Fixture::new(1_936_198 + index as u32, 2);
+			f.body.pibd_params = Arc::new(PibdParams::with_mobile_window_for_test(window));
+			let (peer, messages) = f.supplier(4398 + index as u16);
+			f.poll();
+			assert_eq!(messages.try_iter().count(), 2);
+			assert_eq!(f.body.get_task_num_limit(&f.body.download.lock()), window);
+			assert_eq!(f.body.inbox.lock().capacity, window + 1);
+			for _ in 0..=window {
+				assert!(f.body.enqueue_block(&f.blocks[0], &peer.info, false));
+			}
+			assert!(!f.body.enqueue_block(&f.blocks[1], &peer.info, false));
+			assert_eq!(f.requests_num(), 2);
+			// Another scheduling pass cannot expand the cap or discard queued replies.
+			f.body.fill_tasks(&mut f.body.download.lock()).unwrap();
+			assert_eq!(f.body.inbox.lock().capacity, window + 1);
+			assert_eq!(f.body.take_inbox().0.len(), window + 1);
+		}
 	}
 
 	#[test]

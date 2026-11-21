@@ -10,6 +10,8 @@ workspace = ".."
 edition = "2024"
 
 [features]
+# Exercise the iOS positional PMMR backend on the host.
+test-ios-storage = []
 test-support = ["mwc_util/test-support"]
 
 [dependencies]

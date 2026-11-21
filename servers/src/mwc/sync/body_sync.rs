@@ -3036,6 +3036,45 @@ mod tests {
 		assert_eq!(f.requests_num(), 0);
 	}
 
+	// A retained checkpoint must permit replay of its own descendants.
+	#[test]
+	fn checkpoint_allows_retained_body_replay_without_downloads() {
+		let mut f = Fixture::new(1_935_108, 3);
+		for block in &f.blocks {
+			f.chain
+				.process_block(&mut f.secp, block.clone(), Options::NONE, HashSet::new())
+				.unwrap();
+		}
+		let pin = f.chain.preview_local_checkpoint(2).unwrap();
+		f.chain
+			.set_local_checkpoint(pin.height, &mwc_util::ToHex::to_hex(&pin.last_block_h))
+			.unwrap();
+		f.chain
+			.reset_chain_head(
+				&f.secp,
+				&f.blocks[0].header,
+				mwc_chain::ChainHeadReset::Body,
+			)
+			.unwrap();
+		assert_eq!(f.chain.head().unwrap().height, 1);
+		assert_eq!(f.chain.header_head().unwrap().height, 3);
+		assert!(f
+			.chain
+			.block_exists(&f.blocks[2].hash(f.chain.get_context_id()).unwrap())
+			.unwrap());
+		assert_eq!(f.poll().response, SyncRequestResponses::BodyReady);
+		assert_eq!(f.chain.head().unwrap().height, 3);
+		assert_eq!(f.chain.local_checkpoint().unwrap(), Some(pin));
+		assert!(!f.chain.local_checkpoint_conflict());
+		assert_eq!(f.requests_num(), 0);
+		assert!(f.body.download.lock().tasks.is_empty());
+		assert_eq!(f.poll().response, SyncRequestResponses::BodyReady);
+		assert_eq!(f.chain.head().unwrap().height, 3);
+		assert_eq!(f.chain.local_checkpoint().unwrap(), Some(pin));
+		assert!(!f.chain.local_checkpoint_conflict());
+		assert_eq!(f.requests_num(), 0);
+	}
+
 	// Compare archive, regular, and legacy suppliers at historical and encoding boundaries.
 	// Blocks below the supplier's pruning horizon require archive support. Blocks
 	// between the horizon and the PIBD snapshot cutoff remain eligible for regular

@@ -952,6 +952,7 @@ pub fn process_block_header(
 	if check_known(context_id, header, &head, ctx)?.is_known()
 		&& !has_more_work(header, &header_head)
 	{
+		ctx.batch.validate_checkpoint_header(header)?;
 		return Ok(());
 	}
 
@@ -978,11 +979,13 @@ pub fn process_block_header(
 	// then we can (re)accept this header and process the full block (or request it).
 	// This header is on a fork and we should still accept it as the fork may eventually win.
 	if is_exact_known_header(context_id, header, &header_head, &ctx.batch)? {
+		ctx.batch.validate_checkpoint_header(header)?;
 		return Ok(());
 	}
 
 	// We want to validate this individual header before applying it to our header PMMR.
 	validate_header(context_id, header, ctx)?;
+	ctx.batch.validate_checkpoint_header(header)?;
 
 	// Apply the header to the header PMMR, making sure we put the extension in the correct state
 	// based on previous header first.
@@ -1383,6 +1386,7 @@ fn rewind_and_apply_header_fork_impl(
 	batch: &store::Batch<'_>,
 	recovery_authenticator: Option<&dyn Fn(&BlockHeader) -> Result<(), Error>>,
 ) -> Result<(), Error> {
+	batch.validate_checkpoint_header(header)?;
 	let mut fork_headers = vec![];
 	let mut current = header.clone();
 	let mut visited = HashSet::new();

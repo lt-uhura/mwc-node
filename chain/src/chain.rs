@@ -1092,6 +1092,199 @@ impl Chain {
 		}
 	}
 
+	/// Read the user's optional fixed checkpoint (not a consensus checkpoint).
+	pub fn local_checkpoint(&self) -> Result<Option<Tip>, Error> {
+		Ok(self.store.local_checkpoint()?)
+	}
+
+	/// Local policy conflict observed since startup; does not imply peer misconduct.
+	pub fn local_checkpoint_conflict(&self) -> bool {
+		self.store.local_checkpoint_conflict()
+	}
+
+	/// Positive trailing depth for rolling policy; None for fixed/off.
+	pub fn rolling_checkpoint_depth(&self) -> Result<Option<u64>, Error> {
+		Ok(self.store.rolling_checkpoint_depth()?)
+	}
+
+	/// Preview an exact, body-validated checkpoint a specified number of blocks back.
+	pub fn preview_local_checkpoint(&self, depth: u64) -> Result<Tip, Error> {
+		self.ensure_chain_robust()?;
+		let _headers = self.header_pmmr.read();
+		let _bodies = self.txhashset.read();
+		let batch = self.store.batch_read()?;
+		let head = batch.head()?;
+		if depth == 0 || depth >= head.height || head != batch.header_head()? {
+			return Err(Error::Other("Checkpoint requires a caught-up node and a positive depth smaller than its body height".into()));
+		}
+		let header = self.checkpoint_ancestor(&batch, head.height - depth)?;
+		Ok(Tip::try_from_header(&header)?)
+	}
+
+	fn checkpoint_ancestor(
+		&self,
+		batch: &store::Batch<'_>,
+		height: u64,
+	) -> Result<BlockHeader, Error> {
+		if self.requires_init_recovery.load(Ordering::SeqCst)
+			|| batch
+				.get_chain_marker::<PendingChainOperation>(store::ChainMarker::LastChainOperation)?
+				.is_some()
+		{
+			return Err(Error::ChainRestartRequired);
+		}
+		let (mut current, _) =
+			canonical_tip_header("select local checkpoint", &batch.head()?, batch)?;
+		if height == 0 || height >= current.height {
+			return Err(Error::Other(
+				"Checkpoint must be below the validated body tip and above genesis".into(),
+			));
+		}
+		let mut visited = HashSet::new();
+		while current.height > height {
+			current = crate::checked_previous_header(
+				self.get_context_id(),
+				&current,
+				&mut visited,
+				"select local checkpoint",
+				|h| batch.get_block_header(h),
+			)?;
+		}
+		Ok(current)
+	}
+
+	/// Pin the exact previewed height/hash, under the normal chain writer locks.
+	/// A tip advance is fine; a changed ancestor requires a new user confirmation.
+	pub fn set_local_checkpoint(&self, height: u64, expected_hash: &str) -> Result<Tip, Error> {
+		self.configure_local_checkpoint(height, expected_hash, None)
+	}
+
+	/// Enable fixed or rolling policy only after confirmation of an exact anchor.
+	pub fn configure_local_checkpoint(
+		&self,
+		height: u64,
+		expected_hash: &str,
+		depth: Option<u64>,
+	) -> Result<Tip, Error> {
+		self.ensure_chain_robust()?;
+		let _headers = self.header_pmmr.write();
+		let _bodies = self.txhashset.write();
+		let batch = self.store.batch_write()?;
+		if batch.local_checkpoint()?.is_some() {
+			return Err(Error::Other(
+				"Remove the existing checkpoint explicitly before selecting another".into(),
+			));
+		}
+		if batch.head()? != batch.header_head()? {
+			return Err(Error::Other(
+				"Wait for the node to catch up before pinning a checkpoint".into(),
+			));
+		}
+		if let Some(depth) = depth {
+			if depth == 0 || depth >= batch.head()?.height || height > batch.head()?.height - depth
+			{
+				return Err(Error::Other("Rolling checkpoint requires a positive depth and a sufficiently deep confirmed anchor".into()));
+			}
+		}
+		let header = self.checkpoint_ancestor(&batch, height)?;
+		let pin = Tip::try_from_header(&header)?;
+		if pin.last_block_h.to_hex() != expected_hash {
+			return Err(Error::Other(
+				"Checkpoint preview changed; review and confirm the new block".into(),
+			));
+		}
+		let _update = self.store.checkpoint_update_lock();
+		batch.set_local_checkpoint(Some(&pin))?;
+		batch.set_rolling_checkpoint_depth(depth)?;
+		// Consumers created under the old policy must reselect their snapshot.
+		self.advance_pibd_state_generation()?;
+		batch.commit()?;
+		self.store.clear_checkpoint_conflict()?;
+		Ok(pin)
+	}
+
+	/// Called by native sync maintenance only when peers report sync complete.
+	/// An offline/catching-up caller must pass false. Recheck authoritative heads
+	/// under chain writer locks; never select a header-only or backward checkpoint.
+	pub fn advance_rolling_checkpoint(&self, caught_up: bool) -> Result<Option<Tip>, Error> {
+		if !caught_up
+			|| self.store.local_checkpoint_conflict()
+			|| self.store.rolling_checkpoint_depth()?.is_none()
+		{
+			return Ok(None);
+		}
+		self.ensure_chain_robust()?;
+		let _headers = self.header_pmmr.write();
+		let _bodies = self.txhashset.write();
+		// Avoid a writer transaction on every sync tick when the tip hasn't moved.
+		{
+			let batch = self.store.batch_read()?;
+			let Some(depth) = batch.rolling_checkpoint_depth()? else {
+				return Ok(None);
+			};
+			let Some(pin) = batch.local_checkpoint()? else {
+				return Err(Error::Other("Local checkpoint anchor missing".into()));
+			};
+			let head = batch.head()?;
+			if head != batch.header_head()? || head.height.saturating_sub(depth) <= pin.height {
+				return Ok(None);
+			}
+		}
+		let batch = self.store.batch_write()?;
+		let Some(depth) = batch.rolling_checkpoint_depth()? else {
+			return Ok(None);
+		};
+		if depth == 0 {
+			return Err(Error::Other(
+				"Local checkpoint rolling depth is invalid".into(),
+			));
+		}
+		let Some(old) = batch.local_checkpoint()? else {
+			return Err(Error::Other("Local checkpoint anchor missing".into()));
+		};
+		let head = batch.head()?;
+		let target = head.height.saturating_sub(depth);
+		if head != batch.header_head()? || target <= old.height {
+			return Ok(None);
+		}
+		let header = self.checkpoint_ancestor(&batch, target)?;
+		// Must still descend from the previous anchor, even after an offline gap.
+		batch.validate_checkpoint_header(&header)?;
+		let pin = Tip::try_from_header(&header)?;
+		let _update = self.store.checkpoint_update_lock();
+		if self.store.local_checkpoint_conflict() {
+			return Ok(None);
+		}
+		batch.set_local_checkpoint(Some(&pin))?;
+		self.advance_pibd_state_generation()?;
+		batch.commit()?;
+		Ok(Some(pin))
+	}
+
+	/// Stop automatic advancement without weakening the current anchor.
+	pub fn freeze_local_checkpoint(&self) -> Result<Option<Tip>, Error> {
+		let _headers = self.header_pmmr.write();
+		let _bodies = self.txhashset.write();
+		let batch = self.store.batch_write()?;
+		let pin = batch.local_checkpoint()?;
+		batch.set_rolling_checkpoint_depth(None)?;
+		batch.commit()?;
+		Ok(pin)
+	}
+
+	/// Explicitly remove local policy without deleting or rewinding chain data.
+	pub fn clear_local_checkpoint(&self) -> Result<(), Error> {
+		let _headers = self.header_pmmr.write();
+		let _bodies = self.txhashset.write();
+		let batch = self.store.batch_write()?;
+		let _update = self.store.checkpoint_update_lock();
+		batch.set_local_checkpoint(None)?;
+		batch.set_rolling_checkpoint_depth(None)?;
+		batch.commit()?;
+		self.store.clear_checkpoint_conflict()?;
+		Ok(())
+	}
+
 	/// Reset the selected body and/or header heads to a retained header.
 	/// Header-only resets preserve body state and return false if their target
 	/// became obsolete. Body resets require the target's full block.
@@ -1981,7 +2174,11 @@ impl Chain {
 		let is_known = self.with_robust_header_pmmr_read(|_| {
 			let batch = self.store.batch_read()?;
 			let header_head = batch.header_head()?;
-			pipe::is_exact_known_header(context_id, bh, &header_head, &batch)
+			let known = pipe::is_exact_known_header(context_id, bh, &header_head, &batch)?;
+			if known {
+				batch.validate_checkpoint_header(bh)?;
+			}
+			Ok(known)
 		})?;
 		if is_known {
 			return Ok(());

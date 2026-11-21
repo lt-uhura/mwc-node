@@ -353,6 +353,9 @@ impl Desegmenter {
 			bitmap_root_hash, archive_header.height
 		);
 
+		store
+			.batch_read()?
+			.validate_checkpoint_header(&archive_header)?;
 		let bitmap_mmr_size = Self::calc_bitmap_mmr_size(&archive_header)?;
 		let bitmap_segments = Self::generate_segments(
 			BitmapChunk::LEN_BYTES,

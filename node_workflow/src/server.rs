@@ -588,6 +588,52 @@ pub fn start_dandelion(context_id: u32) -> Result<(), Error> {
 	Ok(())
 }
 
+/// Inspect or explicitly change a node-local fixed checkpoint via the embedded API.
+pub fn local_checkpoint(
+	context_id: u32,
+	action: &str,
+	value: u64,
+	expected_hash: &str,
+	depth: Option<u64>,
+) -> Result<(Option<mwc_chain::Tip>, bool, Option<u64>), Error> {
+	let servers = SERVER_CONTEXT.read();
+	let server = servers
+		.get(&context_id)
+		.ok_or_else(|| Error::ServerError("Node is not running".into()))?;
+	let chain = &server.server.chain;
+	if matches!(action, "preview" | "set" | "set_rolling") && server.server.sync_state.is_syncing()
+	{
+		return Err(Error::ServerError(
+			"Wait for the node to finish syncing before selecting a checkpoint".into(),
+		));
+	}
+	let result = match action {
+		"get" => chain.local_checkpoint(),
+		"preview" => chain.preview_local_checkpoint(value).map(Some),
+		"set" => chain.set_local_checkpoint(value, expected_hash).map(Some),
+		"set_rolling" => chain
+			.configure_local_checkpoint(
+				value,
+				expected_hash,
+				Some(depth.ok_or_else(|| {
+					Error::ServerError("Missing rolling checkpoint depth".into())
+				})?),
+			)
+			.map(Some),
+		"freeze" => chain.freeze_local_checkpoint(),
+		"clear" => chain.clear_local_checkpoint().map(|_| None),
+		_ => return Err(Error::ServerError("Unknown checkpoint action".into())),
+	}
+	.map_err(|e| Error::ServerError(e.to_string()))?;
+	Ok((
+		result,
+		chain.local_checkpoint_conflict(),
+		chain
+			.rolling_checkpoint_depth()
+			.map_err(|e| Error::ServerError(e.to_string()))?,
+	))
+}
+
 /// Get server stats data, used by node UI.
 pub fn get_server_stats(context_id: u32) -> Result<ServerStats, Error> {
 	match SERVER_CONTEXT.try_read() {

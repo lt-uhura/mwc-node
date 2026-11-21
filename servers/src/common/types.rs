@@ -105,6 +105,9 @@ impl From<core::transaction::Error> for Error {
 pub struct ServerConfig {
 	/// Directory under which the rocksdb stores will be created
 	pub db_root: String,
+	/// One-shot explicit local-policy recovery; never persisted to config files.
+	#[serde(skip)]
+	pub clear_local_checkpoint_on_start: bool,
 
 	/// Network address for the Rest API HTTP server.
 	pub api_http_addr: String,
@@ -174,6 +177,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
 	fn default() -> ServerConfig {
 		ServerConfig {
+			clear_local_checkpoint_on_start: false,
 			db_root: "mwc_chain".to_string(),
 			api_http_addr: "127.0.0.1:3413".to_string(),
 			api_secret_path: Some(".api_secret".to_string()),

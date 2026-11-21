@@ -200,6 +200,12 @@ impl SyncRunner {
 				}
 				SyncRequestResponses::SyncDone => {
 					self.sync_state.update(SyncStatus::NoSync);
+					if let Err(e) = self.chain.advance_rolling_checkpoint(
+						!self.stop_state.is_stopped() && self.peers.iter().connected().count() > 0,
+					) {
+						error!("Rolling checkpoint maintenance failed: {}", e);
+					}
+
 					// Report the current tip on each completed outer pass. The polling
 					// loop below spaces these messages about 20 seconds apart while synced.
 					match self.chain.head() {

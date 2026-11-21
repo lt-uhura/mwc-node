@@ -36,6 +36,7 @@ use mwc_keychain::{
 	BlindSum, ExtKeychain, ExtKeychainPath, Identifier, Keychain, SwitchCommitmentType,
 };
 use mwc_util::StopState;
+use mwc_util::ToHex;
 use std::collections::HashSet;
 use std::convert::TryInto;
 #[cfg(unix)]
@@ -4341,4 +4342,280 @@ fn actual_diff_iter_output() {
 		);
 		last_time = elem.timestamp;
 	}
+}
+
+#[test]
+fn rolling_checkpoint_advances_only_caught_up_and_preserves_pause_across_restart() {
+	global::set_local_chain_type(ChainTypes::AutomatedTesting);
+	global::set_local_nrd_enabled(false);
+	let dir = test_chain_dir("rolling_checkpoint");
+	clean_output_dir(&dir);
+	let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+	let genesis = global::get_genesis_block(&secp, 0).unwrap();
+	let kc = ExtKeychain::from_seed(&secp, &SecretKey::new(&secp, &mut SysRng).unwrap().0, false)
+		.unwrap();
+	let chain = init_chain_accepting_test_pow(&secp, &dir, genesis.clone());
+	let mut blocks = vec![];
+	for n in 1..=6 {
+		let b = prepare_block(&mut secp, &kc, &chain.head_header().unwrap(), &chain, n);
+		process_block(&mut secp, &chain, &b);
+		blocks.push(b);
+	}
+	let deep = prepare_block(&mut secp, &kc, &blocks[4].header, &chain, 200);
+	let shallow = prepare_block(&mut secp, &kc, &blocks[5].header, &chain, 100);
+	let pin = chain.preview_local_checkpoint(3).unwrap();
+	assert!(chain
+		.configure_local_checkpoint(pin.height, &pin.last_block_h.to_hex(), Some(0))
+		.is_err());
+	assert!(chain
+		.configure_local_checkpoint(pin.height, &pin.last_block_h.to_hex(), Some(4))
+		.is_err());
+	chain
+		.configure_local_checkpoint(pin.height, &pin.last_block_h.to_hex(), Some(3))
+		.unwrap();
+	for n in 7..=8 {
+		let b = prepare_block(&mut secp, &kc, &chain.head_header().unwrap(), &chain, n);
+		chain
+			.process_block_header(&b.header, Options::SKIP_POW)
+			.unwrap();
+		assert!(chain.advance_rolling_checkpoint(true).unwrap().is_none()); // Header-only tip.
+		process_block(&mut secp, &chain, &b);
+		assert!(chain.advance_rolling_checkpoint(false).unwrap().is_none()); // Offline/catching up.
+		assert_eq!(chain.local_checkpoint().unwrap(), Some(pin));
+	}
+	let advanced = chain.advance_rolling_checkpoint(true).unwrap().unwrap();
+	assert_eq!(advanced.height, 5);
+	assert_eq!(advanced.last_block_h, blocks[4].hash(0).unwrap());
+	drop(chain);
+	let chain = init_chain_accepting_test_pow(&secp, &dir, genesis.clone());
+	assert_eq!(chain.rolling_checkpoint_depth().unwrap(), Some(3));
+	assert!(!chain.local_checkpoint_conflict());
+	assert_eq!(chain.local_checkpoint().unwrap(), Some(advanced));
+	let next = prepare_block(&mut secp, &kc, &chain.head_header().unwrap(), &chain, 9);
+	process_block(&mut secp, &chain, &next);
+	let advanced = chain.advance_rolling_checkpoint(true).unwrap().unwrap();
+	assert_eq!(advanced.height, 6);
+	process_block(&mut secp, &chain, &shallow); // Shorter, higher-work compatible fork.
+	assert_eq!(chain.head().unwrap().height, 7);
+	assert!(chain.advance_rolling_checkpoint(true).unwrap().is_none());
+	assert_eq!(chain.local_checkpoint().unwrap(), Some(advanced)); // Never backward.
+	for n in 101..=103 {
+		let b = prepare_block(&mut secp, &kc, &chain.head_header().unwrap(), &chain, n);
+		process_block(&mut secp, &chain, &b);
+	}
+	let advanced = chain.advance_rolling_checkpoint(true).unwrap().unwrap();
+	assert_eq!(advanced.height, 7);
+	assert_eq!(advanced.last_block_h, shallow.hash(0).unwrap());
+	assert!(chain
+		.process_block_header(&deep.header, Options::SKIP_POW)
+		.is_err());
+	assert!(chain.local_checkpoint_conflict());
+	drop(chain); // No graceful flush is needed to persist a conflict pause.
+	let chain = init_chain_accepting_test_pow(&secp, &dir, genesis.clone());
+	assert!(chain.local_checkpoint_conflict());
+	let next = prepare_block(&mut secp, &kc, &chain.head_header().unwrap(), &chain, 104);
+	process_block(&mut secp, &chain, &next);
+	assert!(chain.advance_rolling_checkpoint(true).unwrap().is_none());
+	assert_eq!(chain.local_checkpoint().unwrap(), Some(advanced));
+	assert_eq!(chain.freeze_local_checkpoint().unwrap(), Some(advanced));
+	assert_eq!(chain.rolling_checkpoint_depth().unwrap(), None);
+	assert!(chain.local_checkpoint_conflict()); // Mode change does not hide warning.
+	drop(chain);
+	let chain = init_chain_accepting_test_pow(&secp, &dir, genesis.clone());
+	assert_eq!(chain.rolling_checkpoint_depth().unwrap(), None);
+	assert_eq!(chain.local_checkpoint().unwrap(), Some(advanced));
+	assert!(chain.advance_rolling_checkpoint(true).unwrap().is_none());
+	assert!(chain.local_checkpoint_conflict());
+	chain.clear_local_checkpoint().unwrap();
+	assert!(!chain.local_checkpoint_conflict());
+	assert_eq!(chain.local_checkpoint().unwrap(), None);
+	let replacement = chain.preview_local_checkpoint(3).unwrap();
+	chain
+		.configure_local_checkpoint(
+			replacement.height,
+			&replacement.last_block_h.to_hex(),
+			Some(3),
+		)
+		.unwrap();
+	drop(chain);
+	// Explicit startup removal clears both mode and pin, but keeps chain data.
+	mwc_chain::ChainStore::clear_local_checkpoint_before_open(0, &dir).unwrap();
+	let chain = init_chain_accepting_test_pow(&secp, &dir, genesis);
+	assert_eq!(chain.rolling_checkpoint_depth().unwrap(), None);
+	assert_eq!(chain.local_checkpoint().unwrap(), None);
+	assert_eq!(chain.head().unwrap().height, 11);
+	drop(chain);
+	clean_output_dir(&dir);
+}
+
+#[test]
+fn local_checkpoint_blocks_deep_higher_work_forks_but_allows_shallow_reorgs() {
+	global::set_local_chain_type(ChainTypes::AutomatedTesting);
+	global::set_local_nrd_enabled(false);
+	let dir = test_chain_dir("local_checkpoint_forks");
+	clean_output_dir(&dir);
+	let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+	let genesis = global::get_genesis_block(&secp, 0).unwrap();
+	let kc = ExtKeychain::from_seed(&secp, &SecretKey::new(&secp, &mut SysRng).unwrap().0, false)
+		.unwrap();
+	let chain = init_chain_accepting_test_pow(&secp, &dir, genesis.clone());
+	let mut blocks = vec![];
+	for n in 1..=6 {
+		let b = prepare_block(&mut secp, &kc, &chain.head_header().unwrap(), &chain, n);
+		process_block(&mut secp, &chain, &b);
+		blocks.push(b);
+	}
+	let deep = prepare_block(&mut secp, &kc, &blocks[1].header, &chain, 100);
+	let shallow = prepare_block(&mut secp, &kc, &blocks[2].header, &chain, 101);
+	let original = chain.head().unwrap();
+	assert!(chain.preview_local_checkpoint(0).is_err());
+	assert!(chain.preview_local_checkpoint(6).is_err());
+	let pin = chain.preview_local_checkpoint(3).unwrap();
+	assert_eq!(pin.height, 3);
+	assert!(chain
+		.set_local_checkpoint(pin.height, "wrong hash")
+		.is_err());
+	chain
+		.set_local_checkpoint(pin.height, &pin.last_block_h.to_hex())
+		.unwrap();
+	assert!(chain
+		.set_local_checkpoint(2, &blocks[1].hash(0).unwrap().to_hex())
+		.is_err());
+	let error = chain
+		.process_block_header(&deep.header, Options::SKIP_POW)
+		.unwrap_err();
+	assert!(
+		error.to_string().contains("Local checkpoint conflict"),
+		"{error}"
+	);
+	assert!(!error.is_bad_data()); // Local policy must not ban an otherwise-valid peer.
+	let batch_error = chain
+		.sync_block_headers(&[deep.header.clone()], Options::SKIP_POW, 0)
+		.unwrap_err();
+	assert!(batch_error
+		.to_string()
+		.contains("Local checkpoint conflict"));
+	assert!(!batch_error.is_bad_data());
+	assert!(chain
+		.process_block(&mut secp, deep.clone(), Options::SKIP_POW, HashSet::new())
+		.is_err());
+	assert_eq!(chain.head().unwrap(), original);
+	assert_eq!(chain.header_head().unwrap(), original);
+	assert!(chain.local_checkpoint_conflict());
+	process_block(&mut secp, &chain, &shallow);
+	assert_eq!(chain.head().unwrap().last_block_h, shallow.hash(0).unwrap());
+	assert_eq!(chain.local_checkpoint().unwrap(), Some(pin)); // Fixed, not rolling.
+	drop(chain);
+	let chain = init_chain_accepting_test_pow(&secp, &dir, genesis);
+	assert_eq!(chain.local_checkpoint().unwrap(), Some(pin));
+	assert!(chain
+		.process_block_header(&deep.header, Options::SKIP_POW)
+		.is_err());
+	chain.clear_local_checkpoint().unwrap();
+	assert_eq!(chain.local_checkpoint().unwrap(), None);
+	// More work than the shallow branch after explicitly removing the policy.
+	let deeper = prepare_block(&mut secp, &kc, &blocks[1].header, &chain, 200);
+	process_block(&mut secp, &chain, &deeper);
+	assert_eq!(chain.head().unwrap().last_block_h, deeper.hash(0).unwrap());
+	drop(chain);
+	clean_output_dir(&dir);
+}
+
+#[test]
+fn local_checkpoint_checks_preexisting_forks_and_all_head_writes() {
+	global::set_local_chain_type(ChainTypes::AutomatedTesting);
+	global::set_local_nrd_enabled(false);
+	let dir = test_chain_dir("local_checkpoint_persisted_fork");
+	clean_output_dir(&dir);
+	let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+	let genesis = global::get_genesis_block(&secp, 0).unwrap();
+	let kc = ExtKeychain::from_seed(&secp, &SecretKey::new(&secp, &mut SysRng).unwrap().0, false)
+		.unwrap();
+	let chain = init_chain_accepting_test_pow(&secp, &dir, genesis);
+	let a = prepare_block(&mut secp, &kc, &chain.head_header().unwrap(), &chain, 1);
+	process_block(&mut secp, &chain, &a);
+	let b = prepare_block(&mut secp, &kc, &a.header, &chain, 10);
+	let alternative = prepare_block(&mut secp, &kc, &a.header, &chain, 2);
+	process_block(&mut secp, &chain, &b);
+	process_block(&mut secp, &chain, &alternative);
+	let c = prepare_block(&mut secp, &kc, &b.header, &chain, 11);
+	process_block(&mut secp, &chain, &c);
+	let old_snapshot = chain.init_desegmenter(2, Hash::from_vec(&[0; 32])).unwrap();
+	assert!(old_snapshot.is_current());
+	let pin = chain.preview_local_checkpoint(1).unwrap();
+	chain
+		.set_local_checkpoint(pin.height, &pin.last_block_h.to_hex())
+		.unwrap();
+	assert!(!old_snapshot.is_current());
+	let store = chain.get_store_for_tests();
+	let rejected_snapshot = mwc_chain::txhashset::Desegmenter::new_guarded(
+		chain.get_txhashset_for_test(),
+		chain.get_header_pmmr_for_test(),
+		alternative.header.clone(),
+		Hash::from_vec(&[0; 32]),
+		chain.genesis(),
+		store.clone(),
+		Arc::new(std::sync::atomic::AtomicBool::new(false)),
+		Arc::new(std::sync::atomic::AtomicU64::new(0)),
+		0,
+	);
+	assert!(
+		matches!(rejected_snapshot, Err(ref e) if e.to_string().contains("Local checkpoint conflict"))
+	);
+	drop(old_snapshot);
+	{
+		let mut batch = store.batch_write().unwrap();
+		let fork_tip = Tip::try_from_header(&alternative.header).unwrap();
+		assert!(batch.save_body_head(&fork_tip).is_err());
+		assert!(batch.save_header_head(&fork_tip).is_err());
+		assert!(batch
+			.save_block_header(
+				&alternative.header,
+				crate::store::header_creation_time(&alternative.header).unwrap()
+			)
+			.is_err());
+		assert!(batch.save_block(&alternative).is_err());
+		assert!(batch
+			.child()
+			.unwrap()
+			.validate_checkpoint_header(&alternative.header)
+			.is_err());
+		// Canonical ancestors remain available for recovery/replay.
+		batch.validate_checkpoint_header(&a.header).unwrap();
+		batch.validate_checkpoint_header(&b.header).unwrap();
+		batch.validate_checkpoint_header(&c.header).unwrap();
+		// A proof-derived hash alone must never let an altered header seed an
+		// ancestry-cache entry for a different complete header using that proof.
+		let mut fork_child = c.header.clone();
+		fork_child.prev_hash = alternative.hash(0).unwrap();
+		assert_eq!(fork_child.hash(0).unwrap(), c.hash(0).unwrap());
+		assert!(batch.validate_checkpoint_header(&fork_child).is_err());
+	}
+	assert_eq!(chain.head().unwrap().last_block_h, c.hash(0).unwrap());
+	let fork_tip = Tip::try_from_header(&alternative.header).unwrap();
+	{
+		// Simulate a downgraded binary that does not know the policy key.
+		let batch = store.batch_write().unwrap();
+		batch.db.put_ser(&[b'H'], &fork_tip).unwrap();
+		batch.db.put_ser(&[b'G'], &fork_tip).unwrap();
+		batch.commit().unwrap();
+	}
+	drop(store);
+	drop(chain);
+	let error = match mwc_chain::ChainStore::new(0, &dir) {
+		Ok(_) => panic!("conflicting persisted head must fail closed"),
+		Err(error) => error,
+	};
+	assert!(error.to_string().contains("Local checkpoint conflict"));
+	// Explicit startup recovery removes only the policy, not blocks or heads.
+	mwc_chain::ChainStore::clear_local_checkpoint_before_open(0, &dir).unwrap();
+	let reopened = mwc_chain::ChainStore::new(0, &dir).unwrap();
+	assert!(reopened.local_checkpoint().unwrap().is_none());
+	assert_eq!(reopened.head().unwrap(), fork_tip);
+	assert_eq!(
+		reopened.get_block(&c.hash(0).unwrap()).unwrap().header,
+		c.header
+	);
+	drop(reopened);
+	clean_output_dir(&dir);
 }

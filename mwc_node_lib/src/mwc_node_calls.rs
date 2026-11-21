@@ -25,6 +25,7 @@ use mwc_crates::serde_json::{json, Value};
 use mwc_crates::zeroize::Zeroizing;
 use mwc_servers::{ServerConfig, ServerStats};
 use mwc_util::logger::CallbackLoggingConfig;
+use mwc_util::ToHex;
 use safer_ffi::prelude::*;
 use std::ffi::CString;
 use std::sync::Arc;
@@ -75,13 +76,21 @@ fn process_request(input: String) -> Result<Value, String> {
 		None => return Err("Not found input 'params' attribute".into()),
 	};
 
-	if method.starts_with("wallet_tor_") { return crate::wallet_transport::request(&method, params); }
+	if method.starts_with("wallet_tor_") {
+		return crate::wallet_transport::request(&method, params);
+	}
 
 	let response = match method.as_str() {
 		"mobile_peer_profile_get" => json!({"version": mwc_p2p::peer_profile::version()}),
 		"mobile_peer_profile_set" => {
-			let name = params.get("name").and_then(Value::as_str).ok_or("Missing peer name")?;
-			let wallet = params.get("wallet").and_then(Value::as_str).ok_or("Missing receiving wallet")?;
+			let name = params
+				.get("name")
+				.and_then(Value::as_str)
+				.ok_or("Missing peer name")?;
+			let wallet = params
+				.get("wallet")
+				.and_then(Value::as_str)
+				.ok_or("Missing receiving wallet")?;
 			mwc_p2p::peer_profile::set(name, wallet)?;
 			json!({"updated": true})
 		}
@@ -213,6 +222,18 @@ fn process_request(input: String) -> Result<Value, String> {
 				.map_err(|e| format!("Unable to start the dandelion service, {}", e))?;
 			json!({})
 		}
+		"local_checkpoint" => {
+			let action: String = get_param(&params, "action")?;
+			let (pin, conflict, depth) = mwc_node_workflow::server::local_checkpoint(
+				get_param(&params, "context_id")?,
+				&action,
+				get_option_param::<u64>(&params, "value")?.unwrap_or(0),
+				&get_option_param::<String>(&params, "hash")?.unwrap_or_default(),
+				get_option_param::<u64>(&params, "depth")?,
+			)
+			.map_err(|e| e.to_string())?;
+			json!({ "checkpoint": pin.map(|p| json!({"height": p.height, "hash": p.last_block_h.to_hex()})), "conflict": conflict, "rolling_depth": depth })
+		}
 		"get_server_stats" => {
 			let stats: ServerStats =
 				mwc_node_workflow::server::get_server_stats(get_param(&params, "context_id")?)
@@ -258,14 +279,18 @@ fn process_create_server_request(params: &mut Value) -> Result<Value, String> {
 		get_object_param(params, "skip_start_blockchain_validation")?;
 
 	let mut config = ServerConfig::default();
+	config.clear_local_checkpoint_on_start =
+		get_option_object_param(params, "clear_local_checkpoint_on_start")?.unwrap_or(false);
 	config.db_root = db_root;
 	config.chain_type =
 		mwc_node_workflow::context::get_chain_type(context_id).map_err(|e| e.to_string())?;
 	config.archive_mode = get_option_object_param(params, "archive_mode")?;
 	// Parse from text because PeerAddrs' visitor borrows string entries.
 	if let Some(value) = params.get("peers_preferred") {
-		config.p2p_config.peers_preferred = Some(serde_json::from_str(&value.to_string())
-			.map_err(|e| format!("Invalid peers_preferred: {}", e))?);
+		config.p2p_config.peers_preferred = Some(
+			serde_json::from_str(&value.to_string())
+				.map_err(|e| format!("Invalid peers_preferred: {}", e))?,
+		);
 	}
 
 	let hook_callback_name: Option<String> = get_option_object_param(params, "hook_callback_name")?;
@@ -405,11 +430,46 @@ mod tests {
 	use mwc_crates::http::StatusCode;
 
 	#[test]
+	fn checkpoint_dispatch_reports_stopped_node_and_rejects_invalid_depth() {
+		let request = json!({"method": "local_checkpoint", "params": {
+			"context_id": u32::MAX, "action": "get"
+		}});
+		let response: Value =
+			serde_json::from_str(&call_mwc_node_request(request.to_string())).unwrap();
+		assert_eq!(response["success"], false);
+		assert!(response["error"]
+			.as_str()
+			.unwrap()
+			.contains("Node is not running"));
+		let mut invalid = request;
+		invalid["params"]["depth"] = json!(-1);
+		let response: Value =
+			serde_json::from_str(&call_mwc_node_request(invalid.to_string())).unwrap();
+		assert_eq!(response["success"], false);
+		assert!(response["error"].as_str().unwrap().contains("depth"));
+	}
+
+	#[test]
+	fn checkpoint_startup_clear_is_never_restored_from_serialized_config() {
+		let mut config = ServerConfig::default();
+		config.clear_local_checkpoint_on_start = true;
+		let mut value = serde_json::to_value(&config).unwrap();
+		assert!(value.get("clear_local_checkpoint_on_start").is_none());
+		value["clear_local_checkpoint_on_start"] = json!(true);
+		let restored: ServerConfig = serde_json::from_value(value).unwrap();
+		assert!(!restored.clear_local_checkpoint_on_start);
+	}
+
+	#[test]
 	fn preferred_peer_json_accepts_addresses_and_rejects_invalid_values() {
 		let value = json!(["64.23.190.163:3414", "159.89.145.191:3414"]);
 		let peers: mwc_p2p::msg::PeerAddrs = serde_json::from_str(&value.to_string()).unwrap();
 		assert_eq!(peers.as_slice().len(), 2);
-		for invalid in [json!(["not a peer"]), json!([42]), json!("64.23.190.163:3414")] {
+		for invalid in [
+			json!(["not a peer"]),
+			json!([42]),
+			json!("64.23.190.163:3414"),
+		] {
 			assert!(serde_json::from_str::<mwc_p2p::msg::PeerAddrs>(&invalid.to_string()).is_err());
 		}
 		assert!(ServerConfig::default().p2p_config.peers_preferred.is_none());

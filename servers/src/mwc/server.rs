@@ -146,7 +146,7 @@ impl Server {
 	pub fn create_server(
 		secp: &Secp256k1,
 		context_id: u32,
-		config: ServerConfig,
+		mut config: ServerConfig,
 		stop_state: Arc<StopState>,
 		skip_start_blockchain_validation: bool,
 	) -> Result<Self, Error> {
@@ -238,6 +238,13 @@ impl Server {
 			None => HashSet::new(),
 		};
 
+		if config.clear_local_checkpoint_on_start {
+			mwc_chain::ChainStore::clear_local_checkpoint_before_open(context_id, &config.db_root)
+				.map_err(|e| {
+					Error::ServerError(format!("Unable to remove local checkpoint: {}", e))
+				})?;
+		}
+		config.clear_local_checkpoint_on_start = false;
 		let shared_chain = Arc::new(
 			mwc_chain::Chain::init(
 				secp,

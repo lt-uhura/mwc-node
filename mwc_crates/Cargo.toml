@@ -147,7 +147,7 @@ num = "0.4"
 num_bigint = { package = "num-bigint", version = "0.5" }
 num_cpus = "1"
 semver = "1.0"
-sysinfo = "0.40"
+
 
 # Platform-specific TLS connector for webhook posting in `servers/src/common/hooks.rs`.
 # We keep Android/non-Android definitions separate because Rust otherwise unifies
@@ -157,3 +157,10 @@ hyper_rustls = { package = "hyper-rustls", version = "0.27" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 hyper_rustls = { package = "hyper-rustls", version = "0.27", default-features = false, features = ["webpki-tokio"] }
+
+# iOS only needs CPU/memory statistics; desktop GPU/IOKit probing is unavailable.
+[target.'cfg(target_os = "ios")'.dependencies]
+sysinfo = { version = "0.40", default-features = false, features = ["system", "apple-app-store"] }
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+sysinfo = "0.40"

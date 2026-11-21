@@ -18,7 +18,7 @@ use mwc_crates::futures;
 use mwc_crates::http::Response;
 use mwc_crates::http_body_util::{BodyExt, Full};
 use mwc_crates::libc;
-use mwc_crates::log::Level;
+use mwc_crates::log::{error, Level};
 use mwc_crates::serde::de::DeserializeOwned;
 use mwc_crates::serde_json;
 use mwc_crates::serde_json::{json, Value};
@@ -75,7 +75,16 @@ fn process_request(input: String) -> Result<Value, String> {
 		None => return Err("Not found input 'params' attribute".into()),
 	};
 
+	if method.starts_with("wallet_tor_") { return crate::wallet_transport::request(&method, params); }
+
 	let response = match method.as_str() {
+		"mobile_peer_profile_get" => json!({"version": mwc_p2p::peer_profile::version()}),
+		"mobile_peer_profile_set" => {
+			let name = params.get("name").and_then(Value::as_str).ok_or("Missing peer name")?;
+			let wallet = params.get("wallet").and_then(Value::as_str).ok_or("Missing receiving wallet")?;
+			mwc_p2p::peer_profile::set(name, wallet)?;
+			json!({"updated": true})
+		}
 		"create_context" => {
 			let context_id = mwc_node_workflow::context::allocate_new_context(
 				get_param(&params, "chain_type")?,
@@ -252,6 +261,12 @@ fn process_create_server_request(params: &mut Value) -> Result<Value, String> {
 	config.db_root = db_root;
 	config.chain_type =
 		mwc_node_workflow::context::get_chain_type(context_id).map_err(|e| e.to_string())?;
+	config.archive_mode = get_option_object_param(params, "archive_mode")?;
+	// Parse from text because PeerAddrs' visitor borrows string entries.
+	if let Some(value) = params.get("peers_preferred") {
+		config.p2p_config.peers_preferred = Some(serde_json::from_str(&value.to_string())
+			.map_err(|e| format!("Invalid peers_preferred: {}", e))?);
+	}
 
 	let hook_callback_name: Option<String> = get_option_object_param(params, "hook_callback_name")?;
 	if let Some(hook_callback_name) = hook_callback_name {
@@ -266,10 +281,21 @@ fn process_create_server_request(params: &mut Value) -> Result<Value, String> {
 				"data": value,
 			});
 
-			// Payload to String is fatal error. Normally payload is well defined, it should never happen
-			let payload = serde_json::to_string(&payload).expect("Json encoding failure");
-			// Converting to C String failure is fatal. It is breaking contract between this library and parent app.
-			let c_payload = CString::new(payload).expect("Unable convert string into C format");
+			// Do not panic the process on encode/CString failure — skip the event.
+			let payload = match serde_json::to_string(&payload) {
+				Ok(s) => s,
+				Err(e) => {
+					error!("node_event_callback: json encode failed: {}", e);
+					return;
+				}
+			};
+			let c_payload = match CString::new(payload) {
+				Ok(s) => s,
+				Err(e) => {
+					error!("node_event_callback: CString conversion failed: {}", e);
+					return;
+				}
+			};
 			let c_compatible_ref: *const libc::c_char = c_payload.as_c_str().as_ptr();
 			// Note, c_compatible_ref can't be stored at C code
 			call_lib_callback(&hook_callback_name, c_compatible_ref);
@@ -282,6 +308,10 @@ fn process_create_server_request(params: &mut Value) -> Result<Value, String> {
 		// the retained field on drop.
 		config.p2p_config.onion_expanded_key = Some(std::mem::take(&mut *onion_expanded_key));
 	}
+
+	// Honor the transport selected by the mobile caller; Tor starts separately.
+	let tor_enabled: Option<bool> = get_option_object_param(params, "tor_enabled")?;
+	config.tor_config.tor_enabled = Some(tor_enabled.unwrap_or(false));
 
 	mwc_node_workflow::server::create_server(
 		context_id,
@@ -373,6 +403,17 @@ pub(crate) fn call_mwc_node_request(input: String) -> String {
 mod tests {
 	use super::*;
 	use mwc_crates::http::StatusCode;
+
+	#[test]
+	fn preferred_peer_json_accepts_addresses_and_rejects_invalid_values() {
+		let value = json!(["64.23.190.163:3414", "159.89.145.191:3414"]);
+		let peers: mwc_p2p::msg::PeerAddrs = serde_json::from_str(&value.to_string()).unwrap();
+		assert_eq!(peers.as_slice().len(), 2);
+		for invalid in [json!(["not a peer"]), json!([42]), json!("64.23.190.163:3414")] {
+			assert!(serde_json::from_str::<mwc_p2p::msg::PeerAddrs>(&invalid.to_string()).is_err());
+		}
+		assert!(ServerConfig::default().p2p_config.peers_preferred.is_none());
+	}
 
 	fn api_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
 		Response::builder()

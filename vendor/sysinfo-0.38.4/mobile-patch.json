@@ -1,0 +1,8 @@
+{
+  "upstream_crate": "sysinfo",
+  "version": "0.38.4",
+  "registry_checksum": "92ab6a2f8bfe508deb3c6406578252e491d299cbbf3bc0529ecc3313aee4a52f",
+  "reason": "Arti 0.48 tor-memquota requires sysinfo 0.38; open_files references macOS-only libproc symbols on iOS.",
+  "change": "src/unix/apple/process.rs: return None for optional open-files metric on iOS, retaining upstream implementation on other targets.",
+  "validation": "Cross-compile and C FFI link for aarch64-apple-ios; host transport regression suite."
+}

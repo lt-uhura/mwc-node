@@ -20,3 +20,5 @@ pub mod ffi;
 
 /// node workflow methods calls.
 pub mod mwc_node_calls;
+
+mod wallet_transport;

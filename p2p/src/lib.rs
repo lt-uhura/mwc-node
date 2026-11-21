@@ -24,6 +24,7 @@
 mod codec;
 mod conn;
 pub mod handshake;
+pub mod peer_profile;
 mod listen;
 pub mod msg;
 pub mod network_status;

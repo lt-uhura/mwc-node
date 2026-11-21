@@ -221,9 +221,16 @@ impl Codec {
 								items_left, MAX_BLOCK_HEADERS
 							)));
 						}
-						// Zero headers are not welcome as well - looks like a spam
+						// An exact empty list is a valid GetHeaders response when
+						// the sender has nothing after our locator. Preserve strict
+						// framing: zero items cannot hide extra body bytes.
 						if items_left == 0 {
-							return Err(Error::BadMessage("Empty headers message".into()));
+							if header.msg_len != 2 {
+								return Err(Error::BadMessage("Empty headers message has trailing body bytes".into()));
+							}
+							self.state = None;
+							self.body_deadline = Option::None;
+							return Ok(Message::Headers(HeadersData { headers: Vec::new(), remaining: 0 }));
 						}
 						self.state = BlockHeaders {
 							bytes_left: header.msg_len.checked_sub(2).ok_or_else(|| {
@@ -682,6 +689,29 @@ mod tests {
 			}
 			Ok(_) => panic!("expected oversized headers count rejection"),
 			Err(err) => panic!("expected bad message rejection, got {:?}", err),
+		}
+	}
+
+	#[test]
+	fn headers_read_accepts_exact_empty_response_and_preserves_next_message() {
+		setup();
+		let mut bytes = headers_message_with_count_only(0);
+		let ping = ping_body();
+		bytes.extend(ser::ser_vec(0, &MsgHeader::new(0, Type::Ping, ping.len()), ProtocolVersion::local(), false).unwrap());
+		bytes.extend(ping);
+		let mut codec = codec_with_input(bytes);
+		match codec.read_inner().unwrap() {
+			Message::Headers(data) => {
+				assert!(data.headers.is_empty());
+				assert_eq!(data.remaining, 0);
+			}
+			_ => panic!("expected empty headers response"),
+		}
+		assert!(codec.is_none_state());
+		assert!(codec.body_deadline.is_none());
+		match codec.read_inner().unwrap() {
+			Message::Ping(ping) => assert_eq!(ping.height, 42),
+			_ => panic!("next frame lost after empty headers"),
 		}
 	}
 

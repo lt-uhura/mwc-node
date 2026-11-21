@@ -2272,6 +2272,34 @@ where
 	extending_with_head(header_pmmr, trees, batch, head, inner)
 }
 
+/// Validate a rewind without committing files or the LMDB child transaction.
+pub(crate) fn preview_rewind<T>(
+	header_pmmr: &mut PMMRHandle<BlockHeader>,
+	trees: &mut TxHashSet,
+	batch: &mut Batch<'_>,
+	head: Tip,
+	inner: impl FnOnce(&mut Extension<'_>, &Batch<'_>) -> Result<T, Error>,
+) -> Result<(T, Vec<(PathBuf, u64, Option<Vec<u8>>)>), Error> {
+	let context_id = batch.db.get_context_id();
+	let child = batch.child()?;
+	let result = {
+		let mut extension = Extension::new(context_id, trees, head);
+		inner(&mut extension, &child)
+	}
+	.and_then(|value| {
+		let mut files = trees.output_pmmr_h.backend.rewind_journal()?;
+		files.extend(trees.rproof_pmmr_h.backend.rewind_journal()?);
+		files.extend(trees.kernel_pmmr_h.backend.rewind_journal()?);
+		Ok((value, files))
+	});
+	// Both success and failure discard every buffered write and LMDB child.
+	drop(child);
+	let mut discard_err = None;
+	record_discard_result(&mut discard_err, header_pmmr.backend.discard());
+	record_discard_result(&mut discard_err, discard_txhashset_backends(trees));
+	result_with_discard(result, discard_result(discard_err), "rewind preview")
+}
+
 /// Starts a new unit of work using an explicit body head for the extension.
 ///
 /// This is for callers such as PIBD finalization where the txhashset PMMRs have

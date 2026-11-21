@@ -240,6 +240,13 @@ impl LeafSet {
 		Ok(())
 	}
 
+	/// Serialize buffered membership for a validated in-place rewind journal.
+	pub(crate) fn rewind_bytes(&self) -> Vec<u8> {
+		let mut bitmap = self.bitmap.clone();
+		bitmap.run_optimize();
+		bitmap.serialize::<Portable>()
+	}
+
 	/// Flush the leaf_set to file.
 	pub fn flush(&mut self) -> io::Result<()> {
 		if !self.needs_flush && self.bitmap == self.bitmap_bak {

@@ -2728,3 +2728,56 @@ impl Readable for ZeroReadElem {
 		Ok(ZeroReadElem)
 	}
 }
+
+#[test]
+fn rewind_journal_is_read_only_and_matches_committed_rewind() {
+	let (data_dir, elems) = setup("rewind_journal");
+	{
+		let mut backend = mwc_store::pmmr::PMMRBackend::new(
+			data_dir.clone(),
+			true,
+			ProtocolVersion(1),
+			0,
+			None,
+			VariableSizeMetadataValidation::Full,
+		)
+		.unwrap();
+		let prefix = load(0, &elems[..4], &mut backend);
+		backend.sync().unwrap();
+		let end = load(prefix, &elems[4..8], &mut backend);
+		backend.sync().unwrap();
+		let baseline = backend.rewind_journal().unwrap();
+		let before: Vec<_> = baseline
+			.iter()
+			.map(|(p, _, _)| (p.clone(), fs::read(p).unwrap()))
+			.collect();
+		backend.rewind(prefix, &Bitmap::new()).unwrap();
+		let plan = backend.rewind_journal().unwrap();
+		assert!(plan
+			.iter()
+			.any(|(p, len, bytes)| bytes.is_none() && *len < fs::metadata(p).unwrap().len()));
+		assert!(plan.iter().any(|(_, _, bytes)| bytes.is_some()));
+		for (p, bytes) in &before {
+			assert_eq!(&fs::read(p).unwrap(), bytes);
+		}
+		backend.discard().unwrap();
+		assert_eq!(backend.unpruned_size().unwrap(), end);
+		assert_eq!(backend.rewind_journal().unwrap(), baseline);
+		backend.rewind(prefix, &Bitmap::new()).unwrap();
+		backend.sync().unwrap();
+		for (p, len, bytes) in plan {
+			assert_eq!(fs::metadata(&p).unwrap().len(), len);
+			if let Some(bytes) = bytes {
+				assert_eq!(fs::read(p).unwrap(), bytes);
+			}
+		}
+		load(prefix, &elems[4..5], &mut backend);
+		assert!(backend
+			.rewind_journal()
+			.unwrap_err()
+			.to_string()
+			.contains("appended bytes"));
+		backend.discard().unwrap();
+	}
+	teardown(data_dir);
+}

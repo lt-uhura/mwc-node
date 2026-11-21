@@ -951,6 +951,27 @@ impl<T: PMMRable> PMMRBackend<T> {
 		Ok(self.hash_file.size()?)
 	}
 
+	/// Export a buffered rewind as file lengths and optional leaf membership.
+	/// No hash/data bytes or database pages are copied. The caller must validate
+	/// the candidate, discard the preview and close handles before applying it.
+	pub fn rewind_journal(&self) -> io::Result<Vec<(PathBuf, u64, Option<Vec<u8>>)>> {
+		let mut files = self.hash_file.rewind_file_lengths()?;
+		files.extend(self.data_file.rewind_file_lengths()?);
+		let mut result: Vec<_> = files
+			.into_iter()
+			.map(|(path, length)| (path, length, None))
+			.collect();
+		if self.prunable {
+			let bytes = self.leaf_set.rewind_bytes();
+			result.push((
+				self.data_dir.join(PMMR_LEAF_FILE),
+				bytes.len() as u64,
+				Some(bytes),
+			));
+		}
+		Ok(result)
+	}
+
 	/// Syncs all files to disk. A call to sync is required to ensure all the
 	/// data has been successfully written to disk.
 	///

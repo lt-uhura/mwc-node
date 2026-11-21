@@ -67,6 +67,8 @@ use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 use std::time::Instant;
 
+mod local_repair;
+
 const SPENT_COMMITMENT_INDEX_CLEAR_CHUNK_SIZE: usize = 10_000;
 const SPENT_COMMITMENT_INDEX_REBUILD_CHUNK_SIZE: usize = 1_000;
 const HISTORICAL_BLOCK_DELETE_CHUNK: usize = 100;
@@ -874,6 +876,12 @@ impl Chain {
 		}
 	}
 
+	/// Finish interrupted legacy repair activation before opening any chain database.
+	/// The caller must hold the exclusive node data-directory lock.
+	pub fn finish_local_repair_activation(db_root: &str) -> Result<(), Error> {
+		local_repair::finish_activation(Path::new(db_root))
+	}
+
 	/// Initializes the blockchain and returns a new Chain instance. Does a
 	/// check on the current chain head to make sure it exists and creates one
 	/// based on the genesis block if necessary. Routine persisted blockchain
@@ -892,6 +900,7 @@ impl Chain {
 		stop_state: Option<Arc<StopState>>,
 		skip_start_blockchain_validation: bool,
 	) -> Result<Chain, Error> {
+		Self::finish_local_repair_activation(&db_root)?;
 		validate_genesis_for_init(secp, context_id, &genesis, pow_verifier)?;
 		if skip_start_blockchain_validation {
 			warn!("init: skipping startup blockchain data validation");
@@ -7332,6 +7341,59 @@ fn setup_head(
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn rewind_preview_discards_files_and_child_transaction_on_success_and_error() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let root = dir.path().join("chain");
+		let chain = crate::tests::chain_test_helper::mine_chain(root.to_str().unwrap(), 5);
+		let head = chain.head().unwrap();
+		let ancestor = chain.get_header_by_height(2).unwrap();
+		let mut headers = chain.header_pmmr.write();
+		let mut trees = chain.txhashset.write();
+		let mut batch = chain.store.batch_write().unwrap();
+		let before = chain.head_header().unwrap();
+		let before_size = trees.output_mmr_size();
+		for fail in [false, true] {
+			let result = txhashset::preview_rewind(
+				&mut headers,
+				&mut trees,
+				&mut batch,
+				head,
+				|ext, child| {
+					ext.rewind(&ancestor, child, None)?;
+					child.save_body_head(&Tip::try_from_header(&ancestor)?)?;
+					if fail {
+						return Err(Error::Other("intentional preview failure".into()));
+					}
+					Ok(())
+				},
+			);
+			if fail {
+				assert!(result
+					.unwrap_err()
+					.to_string()
+					.contains("intentional preview failure"));
+			} else {
+				let (_, plan) = result.unwrap();
+				assert!(!plan.is_empty());
+				for (path, len, bytes) in plan {
+					if bytes.is_none() {
+						assert!(len <= fs::metadata(path).unwrap().len());
+					}
+				}
+			}
+			assert_eq!(batch.head().unwrap(), head);
+			assert_eq!(trees.output_mmr_size(), before_size);
+			trees.roots().unwrap().validate(&before).unwrap();
+		}
+		batch.commit().unwrap();
+		drop(trees);
+		drop(headers);
+		assert_eq!(chain.head().unwrap(), head);
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		chain.validate(&secp, false).unwrap();
+	}
+
 	use super::*;
 	use crate::tests::chain_test_helper::{
 		clean_output_dir, genesis_block, init_chain, mine_chain,

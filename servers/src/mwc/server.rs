@@ -238,6 +238,9 @@ impl Server {
 			None => HashSet::new(),
 		};
 
+		mwc_chain::Chain::finish_local_repair_activation(&config.db_root)
+			.map_err(|e| Error::ServerError(format!("Unable to finish local repair: {}", e)))?;
+
 		if config.clear_local_checkpoint_on_start {
 			mwc_chain::ChainStore::clear_local_checkpoint_before_open(context_id, &config.db_root)
 				.map_err(|e| {

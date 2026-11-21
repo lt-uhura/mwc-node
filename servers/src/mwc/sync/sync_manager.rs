@@ -351,6 +351,41 @@ impl SyncManager {
 		Ok(body)
 	}
 
+	/// Replay only contiguous stored descendants of the validated body head before
+	/// startup header truncation. No peer quorum or imported snapshot is inferred.
+	/// Each block uses normal validation and is a durable cancellation boundary.
+	fn replay_startup_bodies(&self) -> Result<(), Error> {
+		let context_id = self.chain.get_context_id();
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+		loop {
+			if self.stop_state.is_stopped() {
+				return Err(Error::Stopped);
+			}
+			let head = self.chain.head()?;
+			let target = self.chain.header_head()?;
+			if head.height >= target.height {
+				return Ok(());
+			}
+			let header = self.chain.get_header_by_height(head.height + 1)?;
+			// Competing branches remain the ordinary sync coordinator's responsibility.
+			if header.prev_hash != head.last_block_h {
+				return Ok(());
+			}
+			let hash = header.hash(context_id)?;
+			if !self.chain.block_exists(&hash)? {
+				return Ok(());
+			}
+			let block = self.chain.get_block_for_header(&header)?;
+			self.chain
+				.process_block(&mut secp, block, mwc_chain::Options::NONE, HashSet::new())?;
+			if self.chain.head()?.last_block_h != hash {
+				return Err(Error::InvalidPersistedChainState(
+					"Stored startup block did not advance the body head".into(),
+				));
+			}
+		}
+	}
+
 	/// Release a header-only branch whose suppliers have disappeared. Leave room
 	/// for a remaining peer's advertised work to start an ordinary header download.
 	/// Runtime fallback requires at least two outbound peers with known tips,
@@ -362,6 +397,9 @@ impl SyncManager {
 			|| (!startup && !self.state_ready.load(Ordering::Acquire))
 		{
 			return Ok(());
+		}
+		if startup && cfg!(target_os = "ios") {
+			self.replay_startup_bodies()?;
 		}
 		let headers = self.chain.header_head()?;
 		let body = self.chain.head()?;
@@ -1044,6 +1082,44 @@ mod pibd_successor_flow {
 		);
 		fixture.peers.add_connected(Arc::new(supplier)).unwrap();
 		receiver
+	}
+
+	#[test]
+	fn startup_replays_retained_bodies_before_header_truncation() {
+		let f = Fixture::build(961_230, 12, false);
+		let first = f.chain.get_header_by_height(10).unwrap();
+		let third = f.chain.get_header_by_height(12).unwrap();
+		f.chain
+			.reset_chain_head(&f.secp, &first, ChainHeadReset::Body)
+			.unwrap();
+		assert_eq!(f.chain.header_head().unwrap().height, 13);
+		assert_eq!(f.peers.iter().connected().count(), 0);
+		f.manager.replay_startup_bodies().unwrap();
+		assert_eq!(
+			f.chain.head().unwrap().last_block_h,
+			third.hash(f.chain.get_context_id()).unwrap()
+		);
+		// Height thirteen has a header only: stop at the gap, then select the restored tip.
+		f.manager.truncate_header_head(&f.peers, true).unwrap();
+		assert_eq!(f.chain.header_head().unwrap(), f.chain.head().unwrap());
+		f.manager.replay_startup_bodies().unwrap();
+		assert_eq!(f.chain.head().unwrap().height, 12);
+	}
+
+	#[test]
+	fn stopped_startup_preserves_retained_replay_target() {
+		let f = Fixture::build(961_231, 12, false);
+		let first = f.chain.get_header_by_height(10).unwrap();
+		f.chain
+			.reset_chain_head(&f.secp, &first, ChainHeadReset::Body)
+			.unwrap();
+		f.manager.stop_state.stop();
+		assert!(matches!(
+			f.manager.replay_startup_bodies(),
+			Err(Error::Stopped)
+		));
+		assert_eq!(f.chain.head().unwrap().height, 10);
+		assert_eq!(f.chain.header_head().unwrap().height, 13);
 	}
 
 	#[test]

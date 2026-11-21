@@ -172,10 +172,7 @@ impl BodySync {
 	}
 
 	pub fn new(chain: Arc<Chain>) -> Self {
-		let inbox_capacity = chain
-			.get_pibd_params()
-			.get_blocks_request_limit(None)
-			.saturating_mul(2);
+		let inbox_capacity = chain.get_pibd_params().get_blocks_inbox_limit();
 		Self {
 			pibd_params: chain.get_pibd_params().clone(),
 			chain,

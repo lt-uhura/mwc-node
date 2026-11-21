@@ -79,8 +79,21 @@ struct NetworkSpeed {
 	network_speed_multiplier: f64,
 }
 
+// Preserve the shipped iOS request policy without affecting desktop nodes.
+fn mobile_body_request_limit(mobile: bool, diagnostic: Option<&str>) -> Option<usize> {
+	if !mobile {
+		return None;
+	}
+	Some(match diagnostic {
+		Some("7") => 7,
+		Some("14") => 14,
+		_ => 21,
+	})
+}
+
 /// Pibd Sync related params. Note, most of settings are dynamic calculated to match available resources.
 pub struct PibdParams {
+	mobile_body_request_limit: Option<usize>,
 	cpu_num: usize,
 	sys_memory_info: Arc<RecursiveRwLock<SysMemoryInfo>>,
 	network_speed: RecursiveRwLock<NetworkSpeed>,
@@ -91,7 +104,11 @@ impl PibdParams {
 	pub fn new() -> Self {
 		let num_cores = num_cpus::get();
 		let mem_info = SysMemoryInfo::update();
+		let diagnostic = std::env::var("MWC_DIAGNOSTIC_BODY_REQUESTS").ok();
+		let mobile_limit =
+			mobile_body_request_limit(cfg!(target_os = "ios"), diagnostic.as_deref());
 		let res = PibdParams {
+			mobile_body_request_limit: mobile_limit,
 			cpu_num: num_cores,
 			sys_memory_info: Arc::new(RecursiveRwLock::new(mem_info)),
 			network_speed: RecursiveRwLock::new(NetworkSpeed {
@@ -104,6 +121,13 @@ impl PibdParams {
 			res.cpu_num,
 			res.sys_memory_info.read().available_memory_mb
 		);
+		if let Some(limit) = mobile_limit {
+			debug!(
+				"body sync mobile request window={} inbox_limit={}",
+				limit,
+				res.get_blocks_inbox_limit()
+			);
+		}
 		res
 	}
 
@@ -172,12 +196,24 @@ impl PibdParams {
 
 	/// Maximum body-sync tasks, including unanswered requests and buffered blocks.
 	pub fn get_blocks_request_limit(&self, average_latency_ms: Option<u32>) -> usize {
+		if let Some(limit) = self.mobile_body_request_limit {
+			return limit;
+		}
 		let req_limit = self.get_blocks_buffer_size() / 2;
 		cmp::max(
 			1,
 			(req_limit as f64 * self.get_network_speed_multiplier(average_latency_ms)).round()
 				as usize,
 		)
+	}
+
+	/// Bounded receive inbox. iOS retains one extra slot beyond its request window.
+	/// Upstream 7.2 queues responses here instead of the old orphan buffer.
+	pub fn get_blocks_inbox_limit(&self) -> usize {
+		match self.mobile_body_request_limit {
+			Some(limit) => limit.saturating_add(1),
+			None => self.get_blocks_request_limit(None).saturating_mul(2),
+		}
 	}
 
 	/// Number of simultaneous requests for segments we should make per available peer. Note this is currently
@@ -263,6 +299,10 @@ impl PibdParams {
 			return Err("PIBD memory parameter values must not be empty");
 		}
 
+		// System-wide free RAM does not describe an iOS process's memory budget.
+		if cfg!(target_os = "ios") {
+			return Ok(vals[0].clone());
+		}
 		let max_idx = vals.len() - 1;
 		let idx = if available_memory_mb < 500 || num_cores <= 1 {
 			0
@@ -281,7 +321,7 @@ impl PibdParams {
 
 #[cfg(test)]
 mod tests {
-	use super::{PibdParams, PIBD_REQUESTS_TIMEOUT_SECS};
+	use super::{PIBD_REQUESTS_TIMEOUT_SECS, PibdParams, mobile_body_request_limit};
 	use mwc_crates::num_cpus;
 	use mwc_crates::sysinfo::{MemoryRefreshKind, RefreshKind, System};
 	use std::time::{Duration, Instant};
@@ -311,6 +351,34 @@ mod tests {
 			params.get_network_speed_multiplier(Some(PIBD_REQUESTS_TIMEOUT_SECS * 1000));
 
 		assert!(multiplier < 1.0);
+	}
+
+	#[test]
+	fn ios_shipping_window_and_inbox_remain_bounded_across_latencies() {
+		let mut params = PibdParams::new();
+		for diagnostic in [None, Some(""), Some("invalid"), Some("250"), Some("21")] {
+			params.mobile_body_request_limit = mobile_body_request_limit(true, diagnostic);
+			for latency in [None, Some(0), Some(500), Some(30_000)] {
+				assert_eq!(params.get_blocks_request_limit(latency), 21);
+				assert_eq!(params.get_blocks_inbox_limit(), 22);
+			}
+		}
+		for (value, expected) in [("7", 7), ("14", 14)] {
+			params.mobile_body_request_limit = mobile_body_request_limit(true, Some(value));
+			assert_eq!(params.get_blocks_request_limit(None), expected);
+			assert_eq!(params.get_blocks_inbox_limit(), expected + 1);
+		}
+	}
+
+	#[test]
+	fn desktop_ignores_mobile_override_and_preserves_upstream_inbox() {
+		let mut params = PibdParams::new();
+		params.mobile_body_request_limit = mobile_body_request_limit(false, Some("21"));
+		assert_eq!(params.mobile_body_request_limit, None);
+		assert_eq!(
+			params.get_blocks_inbox_limit(),
+			params.get_blocks_request_limit(None) * 2
+		);
 	}
 
 	#[test]

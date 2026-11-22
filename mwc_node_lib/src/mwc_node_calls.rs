@@ -160,10 +160,23 @@ fn process_request(input: String) -> Result<Value, String> {
 		}
 		"start_tor" => {
 			let base_dir: String = get_param(&params, "base_dir")?;
-			mwc_node_workflow::server::start_tor(&get_param(&params, "config")?, &base_dir)
-				.map_err(|e| format!("Unable connect to Tor, {}", e))?;
+            if let Some(context_id) = get_option_param::<u32>(&params, "context_id")? {
+                let token = mwc_p2p::tor::arti::get_arti_cancell_token(context_id)
+                    .ok_or_else(|| "Tor startup context was cancelled".to_string())?;
+                mwc_p2p::tor::arti::start_arti_cancellable(
+                    &get_param(&params, "config")?, std::path::Path::new(&base_dir),
+                    mwc_util::is_console_output_enabled(), false, Some(token),
+                ).map_err(|e| format!("Unable connect to Tor, {}", e))?;
+            } else {
+                mwc_node_workflow::server::start_tor(&get_param(&params, "config")?, &base_dir)
+                    .map_err(|e| format!("Unable connect to Tor, {}", e))?;
+            }
 			json!({})
 		}
+        "cancel_tor_startup" => {
+            mwc_p2p::tor::arti::release_arti_cancelling(get_param(&params, "context_id")?);
+            json!({})
+        }
 		"shutdown_tor" => {
 			mwc_p2p::tor::arti::shutdown_arti();
 			json!({})
@@ -428,6 +441,29 @@ pub(crate) fn call_mwc_node_request(input: String) -> String {
 mod tests {
 	use super::*;
 	use mwc_crates::http::StatusCode;
+
+    #[test]
+    fn tor_startup_cancel_dispatch_is_scoped_and_rejects_late_start() {
+        use mwc_p2p::tor::arti;
+        let id = u32::MAX - 10;
+        arti::init_arti_cancelling(id);
+        let original = arti::get_arti_cancell_token(id).unwrap();
+        let request = json!({"method":"cancel_tor_startup","params":{"context_id":id}});
+        for _ in 0..2 {
+            let reply: Value = serde_json::from_str(&call_mwc_node_request(request.to_string())).unwrap();
+            assert_eq!(reply["success"], true);
+        }
+        assert!(original.is_cancelled());
+        let late = json!({"method":"start_tor","params":{"context_id":id,
+            "base_dir":"unused", "config":{"tor_enabled":true}}});
+        let reply: Value = serde_json::from_str(&call_mwc_node_request(late.to_string())).unwrap();
+        assert_eq!(reply["success"], false);
+        assert!(reply["error"].as_str().unwrap().contains("cancelled"));
+        arti::init_arti_cancelling(id);
+        assert!(!arti::get_arti_cancell_token(id).unwrap().is_cancelled());
+        assert!(original.is_cancelled());
+        arti::release_arti_cancelling(id);
+    }
 
 	#[test]
 	fn checkpoint_dispatch_reports_stopped_node_and_rejects_invalid_depth() {

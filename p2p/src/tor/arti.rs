@@ -440,9 +440,17 @@ pub fn start_arti(
 	print_start_message: bool,
 	cleanup_arti_data: bool,
 ) -> Result<(), Error> {
+	start_arti_cancellable(config, base_dir, print_start_message, cleanup_arti_data, None)
+}
+
+/// Cancel only this startup attempt; never poison the process-wide shutdown token.
+pub fn start_arti_cancellable(
+	config: &TorConfig, base_dir: &Path, print_start_message: bool,
+	cleanup_arti_data: bool, cancellation: Option<CancellationToken>,
+) -> Result<(), Error> {
 	let _start_stop_guard = TOR_ARTI_START_STOP_LOCK.lock();
 
-	if is_shutdown_arti() {
+	if is_shutdown_arti() || cancellation.as_ref().is_some_and(CancellationToken::is_cancelled) {
 		return Err(Error::Interrupted);
 	}
 
@@ -469,8 +477,8 @@ pub fn start_arti(
 	let tor_id = previous_instance_id.saturating_add(1);
 
 	let (new_arti, expiration_time) =
-		ArtiCore::new(config, base_dir, print_start_message, cleanup_arti_data)?;
-	if is_shutdown_arti() {
+		ArtiCore::new(config, base_dir, print_start_message, cleanup_arti_data, cancellation.clone())?;
+	if is_shutdown_arti() || cancellation.as_ref().is_some_and(CancellationToken::is_cancelled) {
 		shutdown_arti_core(new_arti);
 		return Err(Error::Interrupted);
 	}
@@ -771,7 +779,7 @@ fn restart_arti(start_new_client: bool, context_ids: Vec<u32>) -> i64 {
 	// Global shutdown interrupts the retry sleep below.
 	loop {
 		info!("Starting a new Arti client");
-		match ArtiCore::new(&config, base_dir.as_path(), false, false) {
+		match ArtiCore::new(&config, base_dir.as_path(), false, false, None) {
 			Ok((arti_core, expiration_time)) => {
 				info!("New Arti instance is successfully created.");
 				*TOR_ARTI_INSTANCE.write() = Some(arti_core);
@@ -827,6 +835,7 @@ impl ArtiCore {
 		base_dir: &Path,
 		print_start_message: bool,
 		cleanup_arti_data: bool,
+		cancellation: Option<CancellationToken>,
 	) -> Result<(Self, i64), Error> {
 		if !config.is_tor_enabled() {
 			return Err(Error::TorConfig(format!(
@@ -844,7 +853,7 @@ impl ArtiCore {
 		// Bootstrap only the route the user selected. A failed direct connection
 		// must never opt the user into a bridge, and a failed bridge/proxy must
 		// never fall back to a direct connection.
-		let tor_rt = match Self::bootstrap_tor_client(tor_client_config) {
+		let tor_rt = match Self::bootstrap_tor_client(tor_client_config, cancellation) {
 			Ok(tor_rt) => tor_rt,
 			Err(error) => {
 				if is_shutdown_arti() {
@@ -879,6 +888,7 @@ impl ArtiCore {
 
 	fn bootstrap_tor_client(
 		tor_client_config: TorClientConfig,
+		cancellation: Option<CancellationToken>,
 	) -> Result<(Arc<TorClient<PreferredRuntime>>, Runtime), Error> {
 		async fn abort_bootstrap_process(
 			bootstap_process: tokio::task::JoinHandle<Result<(), mwc_crates::arti_client::Error>>,
@@ -1008,7 +1018,7 @@ impl ArtiCore {
 			}
 		};
 
-		let tor_client = arti_rt.block_on(tor_client_future);
+		let tor_client = arti_rt.block_on(cancel_startup_future(tor_client_future, cancellation));
 
 		match tor_client {
 			Ok(tor_client) => Ok((tor_client, arti_rt)),
@@ -1710,4 +1720,40 @@ fn active_object_tracking_rejects_restart_duplicate_and_missing_entries() {
 	unregister_arti_active_object(&name).unwrap();
 	assert!(unregister_arti_active_object(&name).is_err());
 	TOR_RESTART_REQUEST.store(original_restart_request, Ordering::SeqCst);
+}
+
+// Cancellation drops the entire startup future, including its circuit test.
+// The owning runtime is then shut down before another startup can acquire the lock.
+async fn cancel_startup_future<T>(
+    future: impl std::future::Future<Output = Result<T, Error>>,
+    cancellation: Option<CancellationToken>,
+) -> Result<T, Error> {
+    match cancellation {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(Error::Interrupted),
+            result = future => result,
+        },
+        None => future.await,
+    }
+}
+
+#[tokio::test]
+async fn startup_cancellation_is_prompt_and_next_attempt_is_usable() {
+    let token = CancellationToken::new();
+    let signal = token.clone();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let waiter = tokio::spawn(cancel_startup_future(async move {
+        started_tx.send(()).unwrap();
+        std::future::pending::<Result<(), Error>>().await
+    }, Some(token)));
+    started_rx.await.unwrap();
+    signal.cancel();
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await.unwrap().unwrap(), Err(Error::Interrupted)));
+    assert!(cancel_startup_future(async { Ok::<_, Error>(()) },
+        Some(CancellationToken::new())).await.is_ok());
+    // Cancellation wins even if startup was queued and its future is ready.
+    assert!(matches!(cancel_startup_future(async { Ok::<_, Error>(()) },
+        Some(signal)).await, Err(Error::Interrupted)));
 }

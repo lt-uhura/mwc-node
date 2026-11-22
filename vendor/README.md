@@ -17,3 +17,8 @@ platforms; it does not replace a native Windows build.
 See [`tor-ptmgr/MWC-PATCH.md`](tor-ptmgr/MWC-PATCH.md) for the retained patch and
 its removal criteria. The node's existing ten-second Arti runtime shutdown
 allowance remains in place for its bounded transport cleanup.
+
+The `tor-dirclient` 0.48.0 override allows up to sixty seconds for a directory
+response body instead of ten, with a fixed total deadline. See
+[`tor-dirclient/MWC-PATCH.md`](tor-dirclient/MWC-PATCH.md) for reproduction,
+limits, and removal criteria.

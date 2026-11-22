@@ -13,7 +13,7 @@ edition = "2024"
 
 [workspace]
 members = ["api", "chain", "config", "core", "keychain", "mwc_crates", "p2p", "servers", "store", "util", "pool", "node_workflow", "mwc_node_lib"]
-exclude = ["etc/gen_gen", "vendor/tor-ptmgr", "vendor/sysinfo-0.38.4"]
+exclude = ["etc/gen_gen", "vendor/tor-ptmgr", "vendor/tor-dirclient", "vendor/sysinfo-0.38.4"]
 
 [patch.crates-io]
 # Arti memory-quota dependency: guard macOS-only descriptor inspection on iOS.
@@ -21,6 +21,8 @@ sysinfo_038 = { package = "sysinfo", path = "vendor/sysinfo-0.38.4" }
 # Arti 0.48 still leaves quiet PT children running after transport destruction.
 # Keep the shutdown/reaping fix until it is released upstream; see vendor/README.md.
 tor-ptmgr = { path = "vendor/tor-ptmgr" }
+# Bound slow directory-body reads at 60 seconds instead of 10; see vendor/README.md.
+tor-dirclient = { path = "vendor/tor-dirclient" }
 
 [workspace.dependencies]
 thiserror = "2"

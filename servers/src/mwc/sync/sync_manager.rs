@@ -388,10 +388,11 @@ impl SyncManager {
 
 	/// Release a header-only branch whose suppliers have disappeared. Leave room
 	/// for a remaining peer's advertised work to start an ordinary header download.
-	/// Runtime fallback requires at least two outbound peers with known tips,
+	/// Fallback always requires at least two outbound peers with known tips,
 	/// all advertising less work than our selected headers.
 	/// Startup runs after local validation and before peer connections or PIBD,
 	/// so it does not require this sync session to have established state readiness.
+	/// Without peer evidence, preserve the persisted header head for PIBD resume.
 	pub fn truncate_header_head(&self, peers: &Arc<Peers>, startup: bool) -> Result<(), Error> {
 		if self.sync_state.is_txhashset_validation()
 			|| (!startup && !self.state_ready.load(Ordering::Acquire))
@@ -413,11 +414,11 @@ impl SyncManager {
 		let peer_tips: Vec<_> = peers
 			.iter()
 			.connected()
-			.filter(move |peer| peer.info.has_known_tip() && (startup || peer.info.is_outbound()))
+			.filter(|peer| peer.info.has_known_tip() && peer.info.is_outbound())
 			.into_iter()
 			.map(|peer| peer.info.get_height_and_difficulty())
 			.collect();
-		if !startup && peer_tips.len() < MIN_HEADER_FALLBACK_PEERS {
+		if peer_tips.len() < MIN_HEADER_FALLBACK_PEERS {
 			return Ok(());
 		}
 		let best_tip = peer_tips
@@ -1085,7 +1086,7 @@ mod pibd_successor_flow {
 	}
 
 	#[test]
-	fn startup_replays_retained_bodies_before_header_truncation() {
+	fn startup_replays_retained_bodies_and_preserves_headers_without_peers() {
 		let f = Fixture::build(961_230, 12, false);
 		let first = f.chain.get_header_by_height(10).unwrap();
 		let third = f.chain.get_header_by_height(12).unwrap();
@@ -1099,9 +1100,10 @@ mod pibd_successor_flow {
 			f.chain.head().unwrap().last_block_h,
 			third.hash(f.chain.get_context_id()).unwrap()
 		);
-		// Height thirteen has a header only: stop at the gap, then select the restored tip.
+		// Height thirteen has a header only: stop replay at the gap, preserving
+		// the downloaded header for network sync to resume.
 		f.manager.truncate_header_head(&f.peers, true).unwrap();
-		assert_eq!(f.chain.header_head().unwrap(), f.chain.head().unwrap());
+		assert_eq!(f.chain.header_head().unwrap().height, 13);
 		f.manager.replay_startup_bodies().unwrap();
 		assert_eq!(f.chain.head().unwrap().height, 12);
 	}

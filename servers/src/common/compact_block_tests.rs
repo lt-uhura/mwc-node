@@ -796,7 +796,7 @@ fn unsupported_headers_fall_back_to_body_only_after_snapshot_validation() {
 }
 
 #[test]
-fn unsupported_headers_are_truncated_at_startup_before_state_readiness() {
+fn startup_header_fallback_requires_outbound_peer_evidence() {
 	let mut f = Fixture::new(1_934_044);
 	let body = f.chain.head().unwrap();
 	let block = f.block(&[]);
@@ -823,18 +823,28 @@ fn unsupported_headers_are_truncated_at_startup_before_state_readiness() {
 	manager.truncate_header_head(&f.peers, true).unwrap();
 	assert_eq!(f.chain.header_head().unwrap(), abandoned);
 
-	// Before peer discovery/PIBD begins, startup can release the unsupported tip.
-	// It changes header selection, preserves bodies and stored headers, and does
-	// not authorize ordinary downloads before the state-readiness checks run.
+	// No peers is not evidence that the persisted header tip is unsupported.
 	status.update(SyncStatus::AwaitingPeers);
 	manager.truncate_header_head(&f.peers, true).unwrap();
-	assert_eq!(f.chain.header_head().unwrap(), body);
+	assert_eq!(f.chain.header_head().unwrap(), abandoned);
 	assert_eq!(f.chain.head().unwrap(), body);
 	assert!(!manager.state_is_ready());
 	assert_eq!(
 		f.chain.get_block_header(&abandoned.last_block_h).unwrap(),
 		block.header
 	);
+	// One outbound supplier plus an inbound advertisement cannot trigger fallback.
+	let (_outbound, _messages) = f.connect_peer_at(3551, Direction::OutboundTor, body);
+	let (_inbound, _messages) = f.connect_peer_at(3552, Direction::Inbound, body);
+	manager.truncate_header_head(&f.peers, true).unwrap();
+	assert_eq!(f.chain.header_head().unwrap(), abandoned);
+	// With two known outbound tips below our header work, fallback still works.
+	let (_second, _messages) = f.connect_peer_at(3553, Direction::OutboundTor, body);
+	manager.truncate_header_head(&f.peers, true).unwrap();
+	assert_eq!(f.chain.header_head().unwrap(), body);
+	assert_eq!(f.chain.head().unwrap(), body);
+	assert!(!manager.state_is_ready());
+
 	for accepted in &f.history {
 		assert_eq!(
 			f.chain
@@ -847,7 +857,7 @@ fn unsupported_headers_are_truncated_at_startup_before_state_readiness() {
 }
 
 #[test]
-fn server_creation_truncates_headers_before_peer_jobs_start() {
+fn server_restart_preserves_header_progress_before_peer_jobs_start() {
 	for (context, skip_validation) in [(1_934_045, false), (1_934_046, true)] {
 		let mut f = Fixture::new(context);
 		let body = f.chain.head().unwrap();
@@ -855,10 +865,10 @@ fn server_creation_truncates_headers_before_peer_jobs_start() {
 		f.chain
 			.process_block_header(&block.header, Options::NONE)
 			.unwrap();
-		assert!(f.chain.header_head().unwrap().height > body.height);
+		let headers = f.chain.header_head().unwrap();
+		assert!(headers.height > body.height);
 
-		// Force an index rebuild on restart. Its final validation status must
-		// be cleared after Chain::init, or startup truncation silently skips work.
+		// Exercise restart with index rebuild as well as skipped validation.
 		{
 			let store = f.chain.get_store_for_tests();
 			let batch = store.batch_write().unwrap();
@@ -885,17 +895,17 @@ fn server_creation_truncates_headers_before_peer_jobs_start() {
 		.unwrap();
 
 		// No listener, discovery or sync worker has started. Header selection
-		// must already match the retained bodies, even when validation is skipped.
+		// must preserve downloaded progress, even when validation is skipped.
 		assert!(!server.p2p.is_ready());
 		assert_eq!(server.p2p.peers.get_number_connected_peers(), 0);
 		assert_eq!(server.sync_state.status(), SyncStatus::AwaitingPeers);
-		assert_eq!(server.chain.header_head().unwrap(), body);
+		assert_eq!(server.chain.header_head().unwrap(), headers);
 		assert_eq!(server.chain.head().unwrap(), body);
 		assert_eq!(
 			server.p2p.peers.get_head().unwrap(),
 			server.chain.head_header().unwrap()
 		);
-		// Truncation changes selection, preserving both stored headers and bodies.
+		// Both the selected header chain and retained bodies survive reopen.
 		assert_eq!(
 			server
 				.chain

@@ -2381,7 +2381,7 @@ mod tests {
 	}
 
 	#[test]
-	fn archive_startup_still_truncates_headers_above_retained_bodies() {
+	fn archive_startup_preserves_headers_above_retained_bodies_without_peers() {
 		use crate::mwc::sync::sync_manager::SyncManager;
 
 		let mut f = Fixture::new(1_935_092, 3);
@@ -2406,7 +2406,7 @@ mod tests {
 			.unwrap();
 		let body = f.chain.head().unwrap();
 		manager.truncate_header_head(&f.peers, true).unwrap();
-		assert_eq!(f.chain.header_head().unwrap(), body);
+		assert_eq!(f.chain.header_head().unwrap(), tip);
 		assert_eq!(f.chain.head().unwrap(), body);
 		assert!(f.chain.get_block_header(&tip.last_block_h).is_ok());
 		assert!(f.chain.get_block_for_header(&f.blocks[0].header).is_ok());

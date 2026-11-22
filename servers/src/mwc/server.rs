@@ -318,9 +318,9 @@ impl Server {
 			.map_err(|e| Error::ServerError(e.to_string()))?,
 		);
 
-		// Finish header selection before this server can start any peer jobs.
-		// A failure aborts startup instead of leaving unsupported headers in place
-		// while the sync loop waits for peers or state readiness.
+		// Replay retained mobile bodies before this server starts peer jobs.
+		// Preserve header progress until peers supply evidence for fallback; PIBD
+		// still checks retained headers against the selected snapshot checkpoints.
 		sync_manager
 			.truncate_header_head(&p2p_server.peers, true)
 			.map_err(|e| {

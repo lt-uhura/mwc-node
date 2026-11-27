@@ -41,7 +41,7 @@ use State::*;
 const HEADER_IO_TIMEOUT: Duration = Duration::from_millis(1000);
 pub const BODY_IO_TIMEOUT: Duration = Duration::from_millis(60000);
 const HEADER_BATCH_SIZE: usize = 32;
-const READ_CHUNK_SIZE: usize = 8 * 1024;
+const READ_CHUNK_SIZE: usize = 64 * 1024;
 
 enum State {
 	None,
@@ -68,6 +68,7 @@ pub struct Codec {
 	block_extra: bool,
 	stream: TcpDataReadHalfStream,
 	buffer: BytesMut,
+	read_buf: Vec<u8>,
 	state: State,
 	bytes_read: usize,
 	body_deadline: Option<Instant>,
@@ -85,7 +86,8 @@ impl Codec {
 			context_id,
 			block_extra,
 			stream,
-			buffer: BytesMut::with_capacity(8 * 1024),
+			buffer: BytesMut::with_capacity(READ_CHUNK_SIZE),
+			read_buf: Vec::new(),
 			state: None,
 			bytes_read: 0,
 			body_deadline: Option::None,
@@ -149,7 +151,10 @@ impl Codec {
 		}
 
 		self.buffer.reserve(to_read);
-		let mut read_buf = vec![0; min(READ_CHUNK_SIZE, to_read)];
+		let chunk_len = min(READ_CHUNK_SIZE, to_read);
+		if self.read_buf.len() < chunk_len {
+			self.read_buf.resize(chunk_len, 0);
+		}
 		let deadline = self.read_deadline();
 
 		while self.buffer.len() < next_len {
@@ -164,8 +169,8 @@ impl Codec {
 
 			self.set_stream_timeout(timeout)?;
 			let remaining = next_len - self.buffer.len();
-			let read_len = min(read_buf.len(), remaining);
-			match self.stream.read(&mut read_buf[..read_len]) {
+			let read_len = min(chunk_len, remaining);
+			match self.stream.read(&mut self.read_buf[..read_len]) {
 				Ok(0) => {
 					return Err(io::Error::new(
 						io::ErrorKind::UnexpectedEof,
@@ -174,7 +179,7 @@ impl Codec {
 					.into());
 				}
 				Ok(read) => {
-					self.buffer.extend_from_slice(&read_buf[..read]);
+					self.buffer.extend_from_slice(&self.read_buf[..read]);
 					self.bytes_read = self.bytes_read.checked_add(read).ok_or_else(|| {
 						Error::DataOverflow(format!(
 							"Codec::read_inner, bytes_read={} read={}",

@@ -115,8 +115,8 @@ const PROBE_URLS_HTTP: &[&str] = &[
 	"www.apple.com",
 ];
 
-/// Expiraiton time for Arti data. We are expectign the the data can degradate, so we better do clean up once a day
-pub const ARTI_DATA_EXPIRATION_TIME_SEC: i64 = 3600 * 24;
+/// Expiration time for Arti data. Retain guards and directory cache across days so restarts stay warm.
+pub const ARTI_DATA_EXPIRATION_TIME_SEC: i64 = 3600 * 24 * 7;
 
 /// Return a random probe URL.
 pub fn random_http_probe_url() -> &'static str {
@@ -527,7 +527,7 @@ pub fn start_arti_cancellable(
 					} else {
 						let elapsed = Instant::now().duration_since(last_running_time);
 						// Giving 3 minutes to arti to restore
-						elapsed > Duration::from_secs(60)
+						elapsed > Duration::from_secs(180)
 					};
 					need_arti_restart
 						|| TOR_RESTART_REQUEST.load(Ordering::Relaxed)
@@ -1308,16 +1308,23 @@ impl ArtiCore {
 		// connectivity settings, so we accept some reduction in the default
 		// anonymity/safety margin in exchange for keeping the wallet/node usable.
 		let net_params = builder.override_net_params();
-		net_params.insert("cbtdisabled".into(), 1);
-		net_params.insert("cbtinitialtimeout".into(), 120_000);
-		net_params.insert("cbtmintimeout".into(), 60_000);
+		if cfg!(target_os = "ios") {
+			net_params.insert("cbtdisabled".into(), 0);
+			net_params.insert("cbtinitialtimeout".into(), 30_000);
+			net_params.insert("cbtmintimeout".into(), 10_000);
+			net_params.insert("cbtquantile".into(), 80);
+		} else {
+			net_params.insert("cbtdisabled".into(), 1);
+			net_params.insert("cbtinitialtimeout".into(), 120_000);
+			net_params.insert("cbtmintimeout".into(), 60_000);
+			net_params.insert("cbtquantile".into(), 70);
+		}
 		net_params.insert("guard-internet-likely-down-interval".into(), 1800);
 		net_params.insert("guard-nonprimary-guard-connect-timeout".into(), 60);
 		net_params.insert("guard-nonprimary-guard-idle-timeout".into(), 1800);
 		net_params.insert("hs_service_max_rdv_failures".into(), 5);
 		net_params.insert("min_paths_for_circs_pct".into(), 40);
 		net_params.insert("cbtlearntimeout".into(), 600);
-		net_params.insert("cbtquantile".into(), 70);
 
 		Ok((
 			builder

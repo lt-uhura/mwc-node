@@ -79,7 +79,10 @@ struct NetworkSpeed {
 	network_speed_multiplier: f64,
 }
 
-// Preserve the shipped iOS request policy without affecting desktop nodes.
+/// Byte budget cap for mobile buffered body inbox and in-flight received bodies.
+pub const MOBILE_BODY_BUFFER_BYTES_LIMIT: usize = 32 * 1024 * 1024;
+
+// Preserve a bounded, Tor-friendly iOS request policy without affecting desktop nodes.
 fn mobile_body_request_limit(mobile: bool, diagnostic: Option<&str>) -> Option<usize> {
 	if !mobile {
 		return None;
@@ -87,7 +90,10 @@ fn mobile_body_request_limit(mobile: bool, diagnostic: Option<&str>) -> Option<u
 	Some(match diagnostic {
 		Some("7") => 7,
 		Some("14") => 14,
-		_ => 21,
+		Some("21") => 21,
+		Some("48") => 48,
+		Some("64") => 64,
+		_ => 48,
 	})
 }
 
@@ -191,7 +197,21 @@ impl PibdParams {
 
 	/// Number of simultaneous requests for blocks we should make per available peer.
 	pub fn get_blocks_request_per_peer(&self) -> usize {
+		if self.mobile_body_request_limit.is_some() {
+			return 12;
+		}
 		self.cpu_num.saturating_mul(2).min(8)
+	}
+
+	/// Byte budget for buffered mobile blocks so higher block-count windows stay memory-bounded.
+	pub fn get_blocks_buffer_bytes_limit(&self) -> Option<usize> {
+		self.mobile_body_request_limit
+			.map(|_| MOBILE_BODY_BUFFER_BYTES_LIMIT)
+	}
+
+	/// Whether the mobile Tor-aware body scheduling policy is active.
+	pub fn is_mobile_body_policy(&self) -> bool {
+		self.mobile_body_request_limit.is_some()
 	}
 
 	/// Maximum body-sync tasks, including unanswered requests and buffered blocks.
@@ -224,7 +244,7 @@ impl PibdParams {
 	/// Exercise the mobile scheduler policy on host test fixtures.
 	#[cfg(feature = "test-support")]
 	pub fn with_mobile_window_for_test(window: usize) -> Self {
-		assert!([7, 14, 21].contains(&window));
+		assert!([7, 14, 21, 48, 64].contains(&window));
 		let mut params = Self::new();
 		params.mobile_body_request_limit = Some(window);
 		params
@@ -370,15 +390,21 @@ mod tests {
 	#[test]
 	fn ios_shipping_window_and_inbox_remain_bounded_across_latencies() {
 		let mut params = PibdParams::new();
-		for diagnostic in [None, Some(""), Some("invalid"), Some("250"), Some("21")] {
+		for diagnostic in [None, Some(""), Some("invalid"), Some("250"), Some("48")] {
 			params.mobile_body_request_limit = mobile_body_request_limit(true, diagnostic);
+			assert!(params.is_mobile_body_policy());
+			assert_eq!(
+				params.get_blocks_buffer_bytes_limit(),
+				Some(super::MOBILE_BODY_BUFFER_BYTES_LIMIT)
+			);
+			assert_eq!(params.get_blocks_request_per_peer(), 12);
 			for latency in [None, Some(0), Some(500), Some(30_000)] {
-				assert_eq!(params.get_blocks_request_limit(latency), 21);
-				assert_eq!(params.get_blocks_inbox_limit(), 22);
-				assert_eq!(params.get_blocks_inbox_limit_for_tasks(21), 22);
+				assert_eq!(params.get_blocks_request_limit(latency), 48);
+				assert_eq!(params.get_blocks_inbox_limit(), 49);
+				assert_eq!(params.get_blocks_inbox_limit_for_tasks(48), 49);
 			}
 		}
-		for (value, expected) in [("7", 7), ("14", 14)] {
+		for (value, expected) in [("7", 7), ("14", 14), ("21", 21), ("64", 64)] {
 			params.mobile_body_request_limit = mobile_body_request_limit(true, Some(value));
 			assert_eq!(params.get_blocks_request_limit(None), expected);
 			assert_eq!(params.get_blocks_inbox_limit(), expected + 1);
@@ -388,8 +414,10 @@ mod tests {
 	#[test]
 	fn desktop_ignores_mobile_override_and_preserves_upstream_inbox() {
 		let mut params = PibdParams::new();
-		params.mobile_body_request_limit = mobile_body_request_limit(false, Some("21"));
+		params.mobile_body_request_limit = mobile_body_request_limit(false, Some("48"));
 		assert_eq!(params.mobile_body_request_limit, None);
+		assert!(!params.is_mobile_body_policy());
+		assert_eq!(params.get_blocks_buffer_bytes_limit(), None);
 		for task_limit in [0, 1, 21, 128] {
 			assert_eq!(
 				params.get_blocks_inbox_limit_for_tasks(task_limit),

@@ -30,7 +30,7 @@ use mwc_chain::{Chain, ChainHeadReset, Error, SyncState, SyncStatus};
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::{Block, BlockHeader, OutputIdentifier, Segment, TxKernel};
 use mwc_crates::log::{debug, info, warn};
-use mwc_crates::parking_lot::RecursiveRwLock;
+use mwc_crates::parking_lot::{Condvar, Mutex, RecursiveRwLock};
 use mwc_crates::secp::pedersen::RangeProof;
 use mwc_crates::secp::{ContextFlag, Secp256k1};
 use mwc_p2p::{Capabilities, PeerAddr, PeerInfo, Peers};
@@ -38,7 +38,7 @@ use mwc_util::{secp_static, StopState};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MIN_SYNC_TARGET_RESPONSES: usize = 2;
 const MIN_HEADER_FALLBACK_PEERS: usize = 2;
@@ -65,6 +65,7 @@ pub struct SyncManager {
 
 	state_ready: AtomicBool,
 	best_height: AtomicU64,
+	work_signal: (Mutex<u64>, Condvar),
 }
 
 impl SyncManager {
@@ -84,7 +85,34 @@ impl SyncManager {
 			sync_state,
 			stop_state,
 			best_height: AtomicU64::new(0),
+			work_signal: (Mutex::new(0), Condvar::new()),
 		}
+	}
+
+	pub(crate) fn work_epoch(&self) -> u64 {
+		*self.work_signal.0.lock()
+	}
+
+	pub(crate) fn notify_work(&self) {
+		let mut epoch = self.work_signal.0.lock();
+		*epoch = epoch.wrapping_add(1);
+		self.work_signal.1.notify_one();
+	}
+
+	pub(crate) fn wait_for_work_since(
+		&self,
+		since_epoch: u64,
+		timeout: Duration,
+		stop_state: &StopState,
+	) {
+		if stop_state.is_stopped() || timeout.is_zero() {
+			return;
+		}
+		let mut epoch = self.work_signal.0.lock();
+		if *epoch != since_epoch || stop_state.is_stopped() {
+			return;
+		}
+		let _ = self.work_signal.1.wait_for(&mut epoch, timeout);
 	}
 
 	#[cfg(all(test, feature = "test-support"))]
@@ -122,6 +150,7 @@ impl SyncManager {
 		self.body.clear_peer_requests(peer);
 		self.headers_sync_peers.clear_no_response(peer);
 		self.state_sync_peers.clear_no_response(peer);
+		self.notify_work();
 	}
 
 	pub fn sync_request(&self, peers: &Arc<Peers>) -> Result<SyncResponse, Error> {
@@ -494,12 +523,14 @@ impl SyncManager {
 		header_hashes_root: Hash,
 		segment: Segment<Hash>,
 	) -> Result<(), Error> {
-		self.headers_hashes.write().receive_header_hashes_segment(
+		let res = self.headers_hashes.write().receive_header_hashes_segment(
 			peer,
 			header_hashes_root,
 			segment,
 			&self.headers_sync_peers,
-		)
+		);
+		self.notify_work();
+		res
 	}
 
 	/// Regular header and body processing starts only after snapshot validation.
@@ -532,6 +563,7 @@ impl SyncManager {
 					.request_header_block(header, &supplier, &self.state_sync_peers)?;
 			}
 		}
+		self.notify_work();
 		Ok(())
 	}
 
@@ -578,6 +610,7 @@ impl SyncManager {
 			}
 			other => other,
 		})();
+		self.notify_work();
 		result.map_err(|e| {
 			info!("receive_headers from {} failed: {}", peer.addr, e);
 			e
@@ -757,7 +790,9 @@ impl SyncManager {
 		peer: &PeerInfo,
 		reconstructed: bool,
 	) -> Result<bool, Error> {
-		if !self.body.enqueue_block(block, peer, reconstructed) {
+		if self.body.enqueue_block(block, peer, reconstructed) {
+			self.notify_work();
+		} else {
 			warn!(
 				"Block inbox full; leaving response from {} for request retry",
 				peer.addr

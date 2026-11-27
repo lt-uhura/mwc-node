@@ -112,6 +112,15 @@ pub fn connect_and_monitor(
 
 			// CPU usage in the range 0.0 - 1.0
 			let mut cpu_usage: f64 = 0.0;
+			let mut system = System::new_with_specifics(
+				RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_usage()),
+			)
+			.ok();
+			let connect_pool_size = if cfg!(target_os = "ios") && use_tor_connection {
+				12
+			} else {
+				PEER_CONNECT_POOL_SIZE
+			};
 
 			loop {
 				if stop_state.is_stopped() {
@@ -202,12 +211,12 @@ pub fn connect_and_monitor(
 					if has_enough_peers && replacement_attempts == 0 {
 						peers_connect_time = now + time::Duration::from_secs(PEERS_CHECK_TIME_FULL);
 					} else {
-						if connection_threads.len() < PEER_CONNECT_POOL_SIZE {
+						if connection_threads.len() < connect_pool_size {
 							let active_before = connection_threads.len();
 							let attempt_budget = if has_enough_peers {
 								replacement_attempts
 							} else {
-								PEER_CONNECT_POOL_SIZE
+								connect_pool_size
 							};
 							// try to connect to any address sent to the channel
 							if let Err(e) = listen_for_addrs(
@@ -263,20 +272,13 @@ pub fn connect_and_monitor(
 					}
 				}
 
-				let system = System::new_with_specifics(
-					RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_usage()),
-				);
-
 				thread::sleep(time::Duration::from_secs(1));
-				cpu_usage = match system.map(|mut system| {
-					system.refresh_cpu_usage();
-					normalized_cpu_usage(system.cpus().iter().map(|cpu| cpu.usage()))
-				}) {
-					Ok(usage) => usage,
-					Err(e) => {
-						warn!("Unable to query CPU usage: {}", e);
-						0.0
+				cpu_usage = match system.as_mut() {
+					Some(system) => {
+						system.refresh_cpu_usage();
+						normalized_cpu_usage(system.cpus().iter().map(|cpu| cpu.usage()))
 					}
+					None => 0.0,
 				};
 			}
 
@@ -699,9 +701,14 @@ fn listen_for_addrs(
 	}
 
 	let active_start_len = connection_threads.len();
+	let connect_pool_size = if cfg!(target_os = "ios") && use_tor_connection {
+		12
+	} else {
+		PEER_CONNECT_POOL_SIZE
+	};
 
 	while !listen_q_addrs.is_empty() {
-		if connection_threads.len() >= PEER_CONNECT_POOL_SIZE
+		if connection_threads.len() >= connect_pool_size
 			|| connection_threads.len().saturating_sub(active_start_len) >= max_attempts
 		{
 			break;

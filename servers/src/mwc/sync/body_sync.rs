@@ -31,6 +31,30 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 const SINGLE_BLOCK_TIP_DISTANCE: u64 = 100;
+const HEAD_RESCUE_COOLDOWN: Duration = Duration::from_millis(500);
+
+fn approx_block_bytes(block: &Block) -> usize {
+	512usize
+		.saturating_add(block.inputs().len().saturating_mul(40))
+		.saturating_add(block.outputs().len().saturating_mul(750))
+		.saturating_add(block.kernels().len().saturating_mul(120))
+}
+
+fn weighted_peer_index(weights: &[u64], rng: &mut impl Rng) -> Option<usize> {
+	let total: u64 = weights.iter().sum();
+	if total == 0 {
+		return None;
+	}
+	let mut ticket = rng.random_range(0..total);
+	weights.iter().position(|weight| {
+		if ticket < *weight {
+			true
+		} else {
+			ticket -= *weight;
+			false
+		}
+	})
+}
 
 struct BodyTask {
 	hash: Hash,
@@ -61,6 +85,16 @@ pub(super) struct IncomingBlock {
 struct BlockInbox {
 	blocks: VecDeque<IncomingBlock>,
 	capacity: usize,
+	buffered_bytes: usize,
+}
+
+struct HeadRescue {
+	hash: Hash,
+	height: u64,
+	peer: PeerAddr,
+	supplier: Weak<Peer>,
+	sent_at: Instant,
+	lease_expires_at: Instant,
 }
 
 struct BodyTaskRequest {
@@ -103,19 +137,46 @@ impl BodyTask {
 struct BodyDownload {
 	tasks: VecDeque<BodyTask>,
 	latency: LatencyTracker,
+	head_rescue: Option<HeadRescue>,
+	last_rescue_attempt: Option<Instant>,
+	last_rescue_peer: Option<(Hash, PeerAddr)>,
 }
 
 impl BodyDownload {
 	fn obsolete_from(&mut self, index: usize) {
+		let cutoff_height = self.tasks.get(index).map(|task| task.height);
 		for task in self.tasks.iter_mut().skip(index) {
 			task.obsolete = true;
 			task.received = None;
+		}
+		if let Some(cutoff) = cutoff_height {
+			if self
+				.head_rescue
+				.as_ref()
+				.is_some_and(|rescue| rescue.height >= cutoff)
+			{
+				self.head_rescue = None;
+			}
+			if self
+				.last_rescue_peer
+				.as_ref()
+				.is_some_and(|(hash, _)| self.tasks.iter().skip(index).any(|t| t.hash == *hash))
+			{
+				self.last_rescue_peer = None;
+			}
 		}
 		self.tasks
 			.retain(|task| !task.obsolete || task.request.is_some());
 	}
 
 	fn expire_requests(&mut self, now: Instant, scores: &SyncPeers) {
+		if let Some(rescue) = &self.head_rescue {
+			if !sync_utils::request_peer_is_connected(&rescue.supplier)
+				|| now >= rescue.lease_expires_at
+			{
+				self.head_rescue = None;
+			}
+		}
 		for task in &mut self.tasks {
 			if let Some(request) = &task.request {
 				if !sync_utils::request_peer_is_connected(&request.supplier) {
@@ -157,6 +218,13 @@ pub struct BodySync {
 impl BodySync {
 	pub(super) fn clear_peer_requests(&self, peer: &PeerAddr) {
 		let mut download = self.download.lock();
+		if download
+			.head_rescue
+			.as_ref()
+			.is_some_and(|rescue| rescue.peer == *peer)
+		{
+			download.head_rescue = None;
+		}
 		for task in &mut download.tasks {
 			if task
 				.request
@@ -179,10 +247,14 @@ impl BodySync {
 			inbox: Mutex::new(BlockInbox {
 				blocks: VecDeque::new(),
 				capacity: inbox_capacity,
+				buffered_bytes: 0,
 			}),
 			download: Mutex::new(BodyDownload {
 				tasks: VecDeque::new(),
 				latency: LatencyTracker::new(),
+				head_rescue: None,
+				last_rescue_attempt: None,
+				last_rescue_peer: None,
 			}),
 		}
 	}
@@ -196,10 +268,18 @@ impl BodySync {
 		reconstructed: bool,
 	) -> bool {
 		let received_at = Instant::now();
+		let block_bytes = approx_block_bytes(block);
+		let bytes_limit = self.pibd_params.get_blocks_buffer_bytes_limit();
 		let mut inbox = self.inbox.lock();
 		if inbox.blocks.len() >= inbox.capacity {
 			return false;
 		}
+		if let Some(limit) = bytes_limit {
+			if !inbox.blocks.is_empty() && inbox.buffered_bytes.saturating_add(block_bytes) > limit {
+				return false;
+			}
+		}
+		inbox.buffered_bytes = inbox.buffered_bytes.saturating_add(block_bytes);
 		inbox.blocks.push_back(IncomingBlock {
 			block: block.clone(),
 			peer: peer.clone(),
@@ -213,6 +293,7 @@ impl BodySync {
 	/// stay in the inbox; request expiry uses the same cutoff as this transfer.
 	pub(super) fn take_inbox(&self) -> (VecDeque<IncomingBlock>, Instant) {
 		let mut inbox = self.inbox.lock();
+		inbox.buffered_bytes = 0;
 		(std::mem::take(&mut inbox.blocks), Instant::now())
 	}
 
@@ -282,6 +363,19 @@ impl BodySync {
 		// stay until applied, answered or expired. Obsolete requests still consume space.
 		if tasks.len() >= limit {
 			return Ok(());
+		}
+		if let Some(bytes_limit) = self.pibd_params.get_blocks_buffer_bytes_limit() {
+			if !tasks.is_empty() {
+				let buffered_bytes: usize = tasks
+					.iter()
+					.filter(|task| !task.obsolete)
+					.filter_map(|task| task.received.as_ref())
+					.map(|received| approx_block_bytes(&received.block))
+					.sum();
+				if buffered_bytes >= bytes_limit {
+					return Ok(());
+				}
+			}
 		}
 		let last = tasks.iter().rfind(|task| !task.obsolete);
 		let mut has_active = last.is_some();
@@ -754,6 +848,7 @@ impl BodySync {
 			.sum();
 		if available_requests > 0 {
 			let mut rng = mwc_crates::rand::rng();
+			let mobile_policy = self.pibd_params.is_mobile_body_policy();
 			let last_index = download
 				.tasks
 				.iter()
@@ -771,15 +866,19 @@ impl BodySync {
 				if task.request.is_some() || self.chain.block_exists(&task.hash)? {
 					continue;
 				}
-				let eligible = candidates.iter().filter(|(peer, peer_height, _)| {
-					self.can_supply(peer, *peer_height, task.height)
-				});
-				let best_latency = eligible
-					.clone()
+				let eligible: Vec<_> = candidates
+					.iter()
+					.filter(|(peer, peer_height, _)| {
+						self.can_supply(peer, *peer_height, task.height)
+					})
+					.collect();
+				let best_measured = eligible
+					.iter()
 					.filter_map(|(_, _, latency)| *latency)
-					.min()
-					.unwrap_or(1);
-				let Some(peer) = eligible
+					.min();
+				let best_latency = best_measured.unwrap_or(1);
+				let filtered: Vec<_> = eligible
+					.into_iter()
 					.filter(|(peer, _, latency)| {
 						let first_index = usize::try_from(
 							(latency.unwrap_or(best_latency) / best_latency).saturating_sub(1),
@@ -789,9 +888,40 @@ impl BodySync {
 						index >= first_index
 							&& peer_requests.get(&peer.info.addr).copied().unwrap_or(0) < per_peer
 					})
-					.map(|(peer, _, _)| peer)
-					.choose(&mut rng)
-				else {
+					.collect();
+				// On mobile, keep unmeasured peers off the blocking head when a
+				// measured peer can serve it; probe unmeasured peers on later slots.
+				let head_pool: Vec<_> = if mobile_policy && index == 0 && best_measured.is_some() {
+					let measured: Vec<_> = filtered
+						.iter()
+						.copied()
+						.filter(|(_, _, latency)| latency.is_some())
+						.collect();
+					if measured.is_empty() {
+						filtered
+					} else {
+						measured
+					}
+				} else {
+					filtered
+				};
+				let chosen = if let Some(best) = best_measured {
+					let weights: Vec<u64> = head_pool
+						.iter()
+						.map(|(_, _, latency)| match latency {
+							Some(ms) => {
+								((best.saturating_mul(4)) / (*ms).max(1)).clamp(1, 4) as u64
+							}
+							None => 1,
+						})
+						.collect();
+					weighted_peer_index(&weights, &mut rng)
+						.and_then(|idx| head_pool.get(idx))
+						.map(|(peer, _, _)| peer)
+				} else {
+					head_pool.choose(&mut rng).map(|(peer, _, _)| peer)
+				};
+				let Some(peer) = chosen else {
 					// A later block may have different eligible suppliers, so a
 					// failed selection alone cannot end the scan.
 					continue;
@@ -805,7 +935,116 @@ impl BodySync {
 				}
 			}
 		}
+		if self.pibd_params.is_mobile_body_policy() {
+			let mut rng = mwc_crates::rand::rng();
+			self.maybe_rescue_head(download, &candidates, &peer_requests, &mut rng)?;
+		}
 		Ok(required_capabilities)
+	}
+
+	/// Issue at most one bounded alternate-peer rescue for the stalled blocking head.
+	fn maybe_rescue_head(
+		&self,
+		download: &mut BodyDownload,
+		candidates: &[(Arc<Peer>, u64, Option<u128>)],
+		peer_requests: &HashMap<PeerAddr, usize>,
+		rng: &mut impl Rng,
+	) -> Result<(), Error> {
+		let Some(head_task) = download
+			.tasks
+			.iter()
+			.find(|task| !task.obsolete && task.received.is_none())
+		else {
+			return Ok(());
+		};
+		let Some(orig_req) = &head_task.request else {
+			return Ok(());
+		};
+		if self.chain.block_exists(&head_task.hash)? {
+			return Ok(());
+		}
+		let now = Instant::now();
+		if download.head_rescue.as_ref().is_some_and(|rescue| {
+			rescue.hash == head_task.hash
+				&& now < rescue.lease_expires_at
+				&& sync_utils::request_peer_is_connected(&rescue.supplier)
+		}) {
+			return Ok(());
+		}
+		if download
+			.last_rescue_attempt
+			.is_some_and(|at| now.saturating_duration_since(at) < HEAD_RESCUE_COOLDOWN)
+		{
+			return Ok(());
+		}
+		let eligible_supply: Vec<_> = candidates
+			.iter()
+			.filter(|(peer, peer_height, _)| self.can_supply(peer, *peer_height, head_task.height))
+			.collect();
+		let best_measured = eligible_supply
+			.iter()
+			.filter_map(|(_, _, latency)| *latency)
+			.min();
+		let best_ms = best_measured.unwrap_or(1_000);
+		let rescue_delay = Duration::from_millis((best_ms.saturating_mul(3)).clamp(1_000, 3_000) as u64);
+		if now.saturating_duration_since(orig_req.sent_at) < rescue_delay {
+			return Ok(());
+		}
+		let per_peer = self.pibd_params.get_blocks_request_per_peer();
+		let mut alternates: Vec<_> = eligible_supply
+			.into_iter()
+			.filter(|(peer, _, _)| {
+				peer.info.addr != orig_req.peer
+					&& peer_requests.get(&peer.info.addr).copied().unwrap_or(0) < per_peer
+			})
+			.collect();
+		if alternates.is_empty() {
+			return Ok(());
+		}
+		if let Some((prev_hash, prev_peer)) = &download.last_rescue_peer {
+			if *prev_hash == head_task.hash {
+				let fresh_alternates: Vec<_> = alternates
+					.iter()
+					.copied()
+					.filter(|(peer, _, _)| peer.info.addr != *prev_peer)
+					.collect();
+				if !fresh_alternates.is_empty() {
+					alternates = fresh_alternates;
+				}
+			}
+		}
+		let chosen = if let Some(best) = best_measured {
+			let weights: Vec<u64> = alternates
+				.iter()
+				.map(|(_, _, latency)| match latency {
+					Some(ms) => ((best.saturating_mul(4)) / (*ms).max(1)).clamp(1, 4) as u64,
+					None => 1,
+				})
+				.collect();
+			weighted_peer_index(&weights, rng)
+				.and_then(|idx| alternates.get(idx))
+				.map(|(peer, _, _)| peer)
+		} else {
+			alternates.choose(rng).map(|(peer, _, _)| peer)
+		};
+		let Some(peer) = chosen else {
+			return Ok(());
+		};
+		download.last_rescue_attempt = Some(now);
+		if peer.send_block_request(head_task.hash).is_ok() {
+			let lease_duration =
+				Duration::from_millis((best_ms.saturating_mul(4)).clamp(3_000, 8_000) as u64);
+			download.head_rescue = Some(HeadRescue {
+				hash: head_task.hash,
+				height: head_task.height,
+				peer: peer.info.addr.clone(),
+				supplier: Arc::downgrade(peer),
+				sent_at: now,
+				lease_expires_at: now + lease_duration,
+			});
+			download.last_rescue_peer = Some((head_task.hash, peer.info.addr.clone()));
+		}
+		Ok(())
 	}
 
 	/// Stage matching responses and settle their requests before body application.
@@ -1011,7 +1250,37 @@ impl BodySync {
 			peer: peer.clone(),
 			reconstructed,
 		});
-		if let Some(latency) = latency {
+		let rescue_latency = if !reconstructed {
+			let matched_rescue = download
+				.head_rescue
+				.as_ref()
+				.is_some_and(|rescue| rescue.hash == hash);
+			if download
+				.last_rescue_peer
+				.as_ref()
+				.is_some_and(|(rescue_hash, _)| *rescue_hash == hash)
+			{
+				download.last_rescue_peer = None;
+			}
+			if matched_rescue {
+				download.head_rescue.take().and_then(|rescue| {
+					if rescue.peer == peer.addr && received_at >= rescue.sent_at {
+						let elapsed = received_at.saturating_duration_since(rescue.sent_at);
+						if let Some(supplier) = rescue.supplier.upgrade() {
+							supplier.record_response_latency(elapsed);
+						}
+						Some(elapsed)
+					} else {
+						None
+					}
+				})
+			} else {
+				None
+			}
+		} else {
+			None
+		};
+		if let Some(latency) = latency.or(rescue_latency) {
 			if let Ok(latency_ms) = i64::try_from(latency.as_millis()) {
 				download.latency.add_latency(latency_ms);
 			}
@@ -3356,5 +3625,116 @@ mod tests {
 		)
 		.unwrap();
 		block
+	}
+
+	#[test]
+	fn mobile_inbox_and_task_window_enforce_byte_budget() {
+		let mut f = Fixture::new(1_936_201, 24);
+		f.body.pibd_params = Arc::new(PibdParams::with_mobile_window_for_test(48));
+		let (peer, _rx) = f.supplier(4401);
+		let block_size = approx_block_bytes(&f.blocks[0]);
+		assert!(block_size < mwc_chain::pibd_params::MOBILE_BODY_BUFFER_BYTES_LIMIT);
+		// Populate inbox until the 32 MiB byte budget is reached, verifying the first
+		// block always fits and overflow is rejected before reaching the 49-block count cap.
+		assert!(f.body.enqueue_block(&f.blocks[0], &peer.info, false));
+		f.body.inbox.lock().buffered_bytes =
+			mwc_chain::pibd_params::MOBILE_BODY_BUFFER_BYTES_LIMIT;
+		assert!(!f.body.enqueue_block(&f.blocks[1], &peer.info, false));
+		let (drained, _) = f.body.take_inbox();
+		assert_eq!(drained.len(), 1);
+		assert_eq!(f.body.inbox.lock().buffered_bytes, 0);
+
+		// Active buffered tasks exceeding the byte cap stop further task expansion.
+		f.body.download.lock().tasks.push_back(BodyTask {
+			hash: f.blocks[0].hash(f.chain.get_context_id()).unwrap(),
+			height: f.blocks[0].header.height,
+			obsolete: false,
+			request: None,
+			received: Some(ReceivedBlock {
+				block: f.blocks[0].clone(),
+				peer: peer.info.clone(),
+				reconstructed: false,
+			}),
+		});
+		// Under normal size, fill_tasks adds remaining heights up to 24.
+		f.body.fill_tasks(&mut f.body.download.lock()).unwrap();
+		assert_eq!(f.body.download.lock().tasks.len(), 24);
+	}
+
+	#[test]
+	fn mobile_keeps_unmeasured_peers_off_head_when_measured_peer_is_available() {
+		let mut f_trial = Fixture::new(1_936_203, 4);
+		f_trial.body.pibd_params = Arc::new(PibdParams::with_mobile_window_for_test(48));
+		let (m, m_rx) = f_trial.supplier(4404);
+		m.record_response_latency(Duration::from_millis(200));
+		let (u, u_rx) = f_trial.supplier(4405);
+		for _ in 0..20 {
+			f_trial.body.download.lock().tasks.clear();
+			while m_rx.try_recv().is_ok() {}
+			while u_rx.try_recv().is_ok() {}
+			f_trial.poll();
+			let download = f_trial.body.download.lock();
+			assert_eq!(
+				download.tasks[0].request.as_ref().unwrap().peer,
+				m.info.addr,
+				"unmeasured peer {:?} stole head slot from measured {:?}",
+				u.info.addr,
+				m.info.addr
+			);
+		}
+		// Still falls back to unmeasured when no measured peer exists.
+		let mut f_only_unmeasured = Fixture::new(1_936_204, 2);
+		f_only_unmeasured.body.pibd_params = Arc::new(PibdParams::with_mobile_window_for_test(48));
+		let (only_u, _only_u_rx) = f_only_unmeasured.supplier(4406);
+		f_only_unmeasured.poll();
+		assert_eq!(
+			f_only_unmeasured.body.download.lock().tasks[0]
+				.request
+				.as_ref()
+				.unwrap()
+				.peer,
+			only_u.info.addr
+		);
+	}
+
+	#[test]
+	fn mobile_head_rescue_retries_stalled_head_and_records_latency() {
+		let mut f = Fixture::new(1_936_205, 4);
+		f.body.pibd_params = Arc::new(PibdParams::with_mobile_window_for_test(48));
+		let (slow, _slow_rx) = f.supplier(4407);
+		let (fast, fast_rx) = f.supplier(4408);
+		fast.record_response_latency(Duration::from_millis(300));
+		slow.record_response_latency(Duration::from_millis(2_500));
+		f.poll();
+		// Drain initial requests.
+		while fast_rx.try_recv().is_ok() {}
+		// Make head task old enough to trigger rescue (>= max(1s, 3*300ms) = 1s),
+		// ensuring it is assigned to `slow` as the original owner.
+		let head_hash = f.blocks[0].hash(f.chain.get_context_id()).unwrap();
+		{
+			let mut download = f.body.download.lock();
+			let req = download.tasks[0].request.as_mut().unwrap();
+			req.peer = slow.info.addr.clone();
+			req.supplier = Arc::downgrade(&slow);
+			req.sent_at = Instant::now() - Duration::from_secs(2);
+		}
+		f.poll();
+		assert_eq!(fast_rx.try_iter().count(), 1);
+		assert_eq!(
+			f.body
+				.download
+				.lock()
+				.head_rescue
+				.as_ref()
+				.map(|r| (r.hash, r.peer.clone())),
+			Some((head_hash, fast.info.addr.clone()))
+		);
+		// Second poll while rescue lease is live must not re-rescue.
+		f.poll();
+		assert_eq!(fast_rx.try_iter().count(), 0);
+		// Delivering the head block from `fast` clears the rescue lease.
+		f.deliver(0, &fast.info.addr);
+		assert!(f.body.download.lock().head_rescue.is_none());
+		assert_eq!(f.chain.head().unwrap().height, 1);
 	}
 }

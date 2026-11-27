@@ -42,6 +42,7 @@ use mwc_crates::secp::{Secp256k1, SecretKey};
 use mwc_crates::tokio;
 use mwc_crates::tokio::net::TcpStream;
 use mwc_crates::tokio::time::Duration;
+use mwc_crates::arti_client::{IsolationToken, StreamPrefs};
 use mwc_crates::tor_llcrypto::pk::ed25519::{ExpandedKeypair, Keypair};
 use mwc_crates::tor_proto::client::stream::DataStream;
 use mwc_crates::zeroize::{Zeroize, Zeroizing};
@@ -52,9 +53,29 @@ use std::convert::TryFrom;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
+
+const OUTBOUND_TOR_CIRCUIT_POOL_SIZE: usize = 8;
+
+fn outbound_tor_circuit_pool() -> &'static [IsolationToken; OUTBOUND_TOR_CIRCUIT_POOL_SIZE] {
+	static POOL: OnceLock<[IsolationToken; OUTBOUND_TOR_CIRCUIT_POOL_SIZE]> = OnceLock::new();
+	POOL.get_or_init(|| std::array::from_fn(|_| IsolationToken::new()))
+}
+
+fn next_outbound_tor_circuit_slot() -> usize {
+	static NEXT: AtomicUsize = AtomicUsize::new(0);
+	NEXT.fetch_add(1, Ordering::Relaxed) % OUTBOUND_TOR_CIRCUIT_POOL_SIZE
+}
+
+fn next_outbound_tor_stream_prefs() -> StreamPrefs {
+	let pool = outbound_tor_circuit_pool();
+	let slot = next_outbound_tor_circuit_slot();
+	let mut prefs = StreamPrefs::new();
+	prefs.set_isolation(pool[slot]);
+	prefs
+}
 
 // Tor is a transport privacy policy on every platform, including iOS.
 // IP peers use Tor exit circuits; onion peers use onion circuits. No TCP fallback.
@@ -504,8 +525,9 @@ impl Server {
 						arti::get_arti_cancell_token(self.context_id).ok_or(Error::Interrupted)?;
 					let stream = match addr {
 						Ip(socket) => {
+							let prefs = next_outbound_tor_stream_prefs();
 							let connect_res = tokio::select! {
-								res = arti.connect((socket.ip().to_string(), socket.port())) => res,
+								res = arti.connect_with_prefs((socket.ip().to_string(), socket.port()), &prefs) => res,
 								_ = arti_cancelled.cancelled() => {
 									return Err(Error::Interrupted);
 								},
@@ -1273,4 +1295,20 @@ fn tor_privacy_routes_all_peer_addresses_through_tor() {
 		// rejected by the existing non-Tor connection branch.
 		assert!(!use_tor_for_peer(false, &addr));
 	}
+}
+
+#[test]
+fn outbound_tor_circuit_pool_rotates_bounded_tokens() {
+	let pool = outbound_tor_circuit_pool();
+	assert_eq!(pool.len(), OUTBOUND_TOR_CIRCUIT_POOL_SIZE);
+	let slots: Vec<usize> = (0..OUTBOUND_TOR_CIRCUIT_POOL_SIZE * 2)
+		.map(|_| next_outbound_tor_circuit_slot())
+		.collect();
+	for s in &slots {
+		assert!(*s < OUTBOUND_TOR_CIRCUIT_POOL_SIZE);
+	}
+	assert_eq!(slots[..OUTBOUND_TOR_CIRCUIT_POOL_SIZE], slots[OUTBOUND_TOR_CIRCUIT_POOL_SIZE..]);
+	let unique: std::collections::HashSet<usize> = slots.into_iter().collect();
+	assert_eq!(unique.len(), OUTBOUND_TOR_CIRCUIT_POOL_SIZE);
+	let _prefs = next_outbound_tor_stream_prefs();
 }

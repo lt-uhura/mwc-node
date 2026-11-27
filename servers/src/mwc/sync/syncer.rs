@@ -116,6 +116,7 @@ impl SyncRunner {
 	/// errors do not stop the server. Startup still reports thread spawn failure
 	/// through run_sync; after that, sync_loop owns retrying and recovery.
 	fn sync_loop(&self) {
+		mwc_util::worker_qos::configure_sync_worker("sync");
 		if self.stop_state.is_stopped() {
 			return;
 		}
@@ -127,12 +128,21 @@ impl SyncRunner {
 		// Main syncing loop
 		let mut last_peer_dump = time::Instant::now();
 		let mut sleep_time = SYNC_LOOP_INTERVAL_MS;
+		let mut last_work_epoch = self.sync_manager.work_epoch();
 		loop {
 			if self.stop_state.is_stopped() {
 				break;
 			}
-			// Sync manager requests are the source of regular visible sync progress updates.
-			thread::sleep(time::Duration::from_millis(sleep_time));
+			// Wait for incoming sync work or the periodic maintenance tick.
+			self.sync_manager.wait_for_work_since(
+				last_work_epoch,
+				time::Duration::from_millis(sleep_time),
+				&self.stop_state,
+			);
+			if self.stop_state.is_stopped() {
+				break;
+			}
+			last_work_epoch = self.sync_manager.work_epoch();
 
 			// Onle in a while let's dump the peers. Needed to understand how network is doing
 			if last_peer_dump.elapsed() > time::Duration::from_secs(60 * 20) {
@@ -178,12 +188,12 @@ impl SyncRunner {
 					self.sync_state.update(SyncStatus::AwaitingPeers);
 					self.peers
 						.set_boost_peers_capabilities(sync_reponse.peers_capabilities);
-					// Spend some extra time, not to flood logs
-					for _ in 0..5 {
-						if !self.stop_state.is_stopped() {
-							thread::sleep(time::Duration::from_secs(1));
-						}
-					}
+					// Wake early if new peer connections or responses arrive, capped at 5s.
+					self.sync_manager.wait_for_work_since(
+						last_work_epoch,
+						time::Duration::from_secs(5),
+						&self.stop_state,
+					);
 				}
 				SyncRequestResponses::Syncing
 				| SyncRequestResponses::WaitingForHeaders

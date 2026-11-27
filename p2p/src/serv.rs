@@ -57,7 +57,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
-const OUTBOUND_TOR_CIRCUIT_POOL_SIZE: usize = 8;
+const OUTBOUND_TOR_CIRCUIT_POOL_SIZE: usize = 12;
 
 fn outbound_tor_circuit_pool() -> &'static [IsolationToken; OUTBOUND_TOR_CIRCUIT_POOL_SIZE] {
 	static POOL: OnceLock<[IsolationToken; OUTBOUND_TOR_CIRCUIT_POOL_SIZE]> = OnceLock::new();

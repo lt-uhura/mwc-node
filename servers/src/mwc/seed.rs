@@ -117,7 +117,7 @@ pub fn connect_and_monitor(
 			)
 			.ok();
 			let connect_pool_size = if cfg!(target_os = "ios") && use_tor_connection {
-				12
+				16
 			} else {
 				PEER_CONNECT_POOL_SIZE
 			};
@@ -702,7 +702,7 @@ fn listen_for_addrs(
 
 	let active_start_len = connection_threads.len();
 	let connect_pool_size = if cfg!(target_os = "ios") && use_tor_connection {
-		12
+		16
 	} else {
 		PEER_CONNECT_POOL_SIZE
 	};

@@ -319,13 +319,20 @@ impl SyncManager {
 			}
 		};
 		let header_target = self.tip_headers.active_target_height(peers);
+		let header_catching_up = if let Some(target) = header_target {
+			target.saturating_sub(self.chain.header_head()?.height) >= SYNC_STATUS_TIP_DISTANCE
+		} else {
+			false
+		};
 		// Always schedule body work too: the visible header status must not pause it.
-		let mut body = self.body.request(
+		// Suppress transient BodySync status transitions while HeaderSync is catching up.
+		let mut body = self.body.request_with_status(
 			peers,
 			&self.sync_state,
 			&self.state_sync_peers,
 			header_target.is_some(),
 			timeout_cutoff,
+			!header_catching_up,
 		)?;
 		self.check_pibd_progress()?;
 		if peers.iter().connected().count() == 0 {

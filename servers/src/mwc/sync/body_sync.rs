@@ -140,10 +140,14 @@ struct BodyDownload {
 	head_rescue: Option<HeadRescue>,
 	last_rescue_attempt: Option<Instant>,
 	last_rescue_peer: Option<(Hash, PeerAddr)>,
+	ready_prefix_since: Option<Instant>,
 }
 
 impl BodyDownload {
 	fn obsolete_from(&mut self, index: usize) {
+		if index == 0 {
+			self.ready_prefix_since = None;
+		}
 		let cutoff_height = self.tasks.get(index).map(|task| task.height);
 		for task in self.tasks.iter_mut().skip(index) {
 			task.obsolete = true;
@@ -255,6 +259,7 @@ impl BodySync {
 				head_rescue: None,
 				last_rescue_attempt: None,
 				last_rescue_peer: None,
+				ready_prefix_since: None,
 			}),
 		}
 	}
@@ -525,9 +530,27 @@ impl BodySync {
 		scores: &SyncPeers,
 	) -> Result<Option<PeerAddr>, Error> {
 		let (blocks, indices, reached_boundary) = self.ready_full_blocks(download)?;
-		let minimum_batch = (download.tasks.len() / 3).min(10);
-		if !reached_boundary && blocks.len() < minimum_batch {
-			return Ok(None);
+		if self.pibd_params.is_mobile_body_policy() {
+			if blocks.is_empty() {
+				download.ready_prefix_since = None;
+				if !reached_boundary {
+					return Ok(None);
+				}
+			} else {
+				let since = *download.ready_prefix_since.get_or_insert_with(Instant::now);
+				let target_batch = (download.tasks.len() / 4).clamp(16, 32);
+				if !reached_boundary
+					&& blocks.len() < target_batch
+					&& since.elapsed() < Duration::from_millis(1_500)
+				{
+					return Ok(None);
+				}
+			}
+		} else {
+			let minimum_batch = (download.tasks.len() / 3).min(10);
+			if !reached_boundary && blocks.len() < minimum_batch {
+				return Ok(None);
+			}
 		}
 		if blocks.len() > 1 {
 			match self
@@ -535,6 +558,7 @@ impl BodySync {
 				.process_blocks(secp, &blocks, Options::NONE, Default::default())
 			{
 				Ok(_) => {
+					download.ready_prefix_since = None;
 					for index in indices {
 						let task = &mut download.tasks[index];
 						if let Some(response) = task.received.take() {
@@ -631,6 +655,7 @@ impl BodySync {
 				supplier.update(header.height, header.total_difficulty());
 				scores.report_ok_response(&supplier.addr);
 			}
+			download.ready_prefix_since = None;
 			if task.request.is_some() {
 				// Another path (or a compact reconstruction) supplied this body.
 				// The full request is still on the wire and retains its allowance.
@@ -692,6 +717,25 @@ impl BodySync {
 		headers_in_flight: bool,
 		timeout_cutoff: Instant,
 	) -> Result<SyncResponse, Error> {
+		self.request_with_status(
+			peers,
+			sync_state,
+			scores,
+			headers_in_flight,
+			timeout_cutoff,
+			true,
+		)
+	}
+
+	pub(super) fn request_with_status(
+		&self,
+		peers: &Arc<Peers>,
+		sync_state: &SyncState,
+		scores: &SyncPeers,
+		headers_in_flight: bool,
+		timeout_cutoff: Instant,
+		update_body_status: bool,
+	) -> Result<SyncResponse, Error> {
 		let target = self.chain.header_head()?;
 		let head = self.chain.head()?;
 		let Some(mut download) = self.download.try_lock() else {
@@ -751,17 +795,19 @@ impl BodySync {
 			.unwrap_or(current_height);
 		// Preserve Done (NoSync) only if it is the current status and the gap is
 		// under ten blocks. Check under the status lock; all other states update normally.
-		sync_state.update_if(
-			SyncStatus::BodySync {
-				archive_height: start_height,
-				current_height,
-				highest_height: target.height,
-			},
-			|status| {
-				status != SyncStatus::NoSync
-					|| target.height.saturating_sub(head.height) >= SYNC_STATUS_TIP_DISTANCE
-			},
-		);
+		if update_body_status {
+			sync_state.update_if(
+				SyncStatus::BodySync {
+					archive_height: start_height,
+					current_height,
+					highest_height: target.height,
+				},
+				|status| {
+					status != SyncStatus::NoSync
+						|| target.height.saturating_sub(head.height) >= SYNC_STATUS_TIP_DISTANCE
+				},
+			);
+		}
 		let requests = download
 			.tasks
 			.iter()
@@ -877,6 +923,7 @@ impl BodySync {
 					.filter_map(|(_, _, latency)| *latency)
 					.min();
 				let best_latency = best_measured.unwrap_or(1);
+				let step_multiplier = if mobile_policy { 4usize } else { 1usize };
 				let filtered: Vec<_> = eligible
 					.into_iter()
 					.filter(|(peer, _, latency)| {
@@ -884,14 +931,15 @@ impl BodySync {
 							(latency.unwrap_or(best_latency) / best_latency).saturating_sub(1),
 						)
 						.unwrap_or(usize::MAX)
+						.saturating_mul(step_multiplier)
 						.min(last_index);
 						index >= first_index
 							&& peer_requests.get(&peer.info.addr).copied().unwrap_or(0) < per_peer
 					})
 					.collect();
-				// On mobile, keep unmeasured peers off the blocking head when a
+				// On mobile, keep unmeasured peers off the front zone when a
 				// measured peer can serve it; probe unmeasured peers on later slots.
-				let head_pool: Vec<_> = if mobile_policy && index == 0 && best_measured.is_some() {
+				let head_pool: Vec<_> = if mobile_policy && index < 8 && best_measured.is_some() {
 					let measured: Vec<_> = filtered
 						.iter()
 						.copied()
@@ -906,11 +954,13 @@ impl BodySync {
 					filtered
 				};
 				let chosen = if let Some(best) = best_measured {
+					let (weight_scale, weight_cap) = if mobile_policy { (8, 16) } else { (4, 4) };
 					let weights: Vec<u64> = head_pool
 						.iter()
 						.map(|(_, _, latency)| match latency {
 							Some(ms) => {
-								((best.saturating_mul(4)) / (*ms).max(1)).clamp(1, 4) as u64
+								((best.saturating_mul(weight_scale)) / (*ms).max(1))
+									.clamp(1, weight_cap) as u64
 							}
 							None => 1,
 						})
@@ -986,16 +1036,17 @@ impl BodySync {
 			.filter_map(|(_, _, latency)| *latency)
 			.min();
 		let best_ms = best_measured.unwrap_or(1_000);
-		let rescue_delay = Duration::from_millis((best_ms.saturating_mul(3)).clamp(1_000, 3_000) as u64);
+		let rescue_delay = Duration::from_millis((best_ms.saturating_mul(2)).clamp(600, 1_500) as u64);
 		if now.saturating_duration_since(orig_req.sent_at) < rescue_delay {
 			return Ok(());
 		}
 		let per_peer = self.pibd_params.get_blocks_request_per_peer();
+		// Permit +1 headroom over normal per-peer limit so busy fast peers can rescue a stalled head.
 		let mut alternates: Vec<_> = eligible_supply
 			.into_iter()
 			.filter(|(peer, _, _)| {
 				peer.info.addr != orig_req.peer
-					&& peer_requests.get(&peer.info.addr).copied().unwrap_or(0) < per_peer
+					&& peer_requests.get(&peer.info.addr).copied().unwrap_or(0) <= per_peer
 			})
 			.collect();
 		if alternates.is_empty() {
@@ -1013,27 +1064,19 @@ impl BodySync {
 				}
 			}
 		}
-		let chosen = if let Some(best) = best_measured {
-			let weights: Vec<u64> = alternates
-				.iter()
-				.map(|(_, _, latency)| match latency {
-					Some(ms) => ((best.saturating_mul(4)) / (*ms).max(1)).clamp(1, 4) as u64,
-					None => 1,
-				})
-				.collect();
-			weighted_peer_index(&weights, rng)
-				.and_then(|idx| alternates.get(idx))
-				.map(|(peer, _, _)| peer)
-		} else {
-			alternates.choose(rng).map(|(peer, _, _)| peer)
-		};
+		let chosen = alternates
+			.iter()
+			.filter_map(|(peer, _, latency)| latency.map(|ms| (ms, peer)))
+			.min_by_key(|(ms, _)| *ms)
+			.map(|(_, peer)| peer)
+			.or_else(|| alternates.choose(rng).map(|(peer, _, _)| peer));
 		let Some(peer) = chosen else {
 			return Ok(());
 		};
 		download.last_rescue_attempt = Some(now);
 		if peer.send_block_request(head_task.hash).is_ok() {
 			let lease_duration =
-				Duration::from_millis((best_ms.saturating_mul(4)).clamp(3_000, 8_000) as u64);
+				Duration::from_millis((best_ms.saturating_mul(3)).clamp(1_500, 3_500) as u64);
 			download.head_rescue = Some(HeadRescue {
 				hash: head_task.hash,
 				height: head_task.height,
@@ -3663,8 +3706,8 @@ mod tests {
 
 	#[test]
 	fn mobile_keeps_unmeasured_peers_off_head_when_measured_peer_is_available() {
-		let mut f_trial = Fixture::new(1_936_203, 4);
-		f_trial.body.pibd_params = Arc::new(PibdParams::with_mobile_window_for_test(48));
+		let mut f_trial = Fixture::new(1_936_203, 10);
+		f_trial.body.pibd_params = Arc::new(PibdParams::with_mobile_window_for_test(128));
 		let (m, m_rx) = f_trial.supplier(4404);
 		m.record_response_latency(Duration::from_millis(200));
 		let (u, u_rx) = f_trial.supplier(4405);
@@ -3674,17 +3717,20 @@ mod tests {
 			while u_rx.try_recv().is_ok() {}
 			f_trial.poll();
 			let download = f_trial.body.download.lock();
-			assert_eq!(
-				download.tasks[0].request.as_ref().unwrap().peer,
-				m.info.addr,
-				"unmeasured peer {:?} stole head slot from measured {:?}",
-				u.info.addr,
-				m.info.addr
-			);
+			for slot in 0..8 {
+				assert_eq!(
+					download.tasks[slot].request.as_ref().unwrap().peer,
+					m.info.addr,
+					"unmeasured peer {:?} stole front slot {} from measured {:?}",
+					u.info.addr,
+					slot,
+					m.info.addr
+				);
+			}
 		}
 		// Still falls back to unmeasured when no measured peer exists.
 		let mut f_only_unmeasured = Fixture::new(1_936_204, 2);
-		f_only_unmeasured.body.pibd_params = Arc::new(PibdParams::with_mobile_window_for_test(48));
+		f_only_unmeasured.body.pibd_params = Arc::new(PibdParams::with_mobile_window_for_test(128));
 		let (only_u, _only_u_rx) = f_only_unmeasured.supplier(4406);
 		f_only_unmeasured.poll();
 		assert_eq!(
@@ -3699,27 +3745,37 @@ mod tests {
 
 	#[test]
 	fn mobile_head_rescue_retries_stalled_head_and_records_latency() {
-		let mut f = Fixture::new(1_936_205, 4);
-		f.body.pibd_params = Arc::new(PibdParams::with_mobile_window_for_test(48));
+		let mut f = Fixture::new(1_936_205, 25);
+		f.body.pibd_params = Arc::new(PibdParams::with_mobile_window_for_test(128));
 		let (slow, _slow_rx) = f.supplier(4407);
+		let (medium, medium_rx) = f.supplier(4409);
 		let (fast, fast_rx) = f.supplier(4408);
 		fast.record_response_latency(Duration::from_millis(300));
+		medium.record_response_latency(Duration::from_millis(900));
 		slow.record_response_latency(Duration::from_millis(2_500));
 		f.poll();
-		// Drain initial requests.
 		while fast_rx.try_recv().is_ok() {}
-		// Make head task old enough to trigger rescue (>= max(1s, 3*300ms) = 1s),
-		// ensuring it is assigned to `slow` as the original owner.
+		while medium_rx.try_recv().is_ok() {}
+		// Assign head slot to `slow` (old enough for rescue) and saturate `fast` at
+		// per_peer (24) to verify deterministic fastest-peer selection with +1 headroom.
 		let head_hash = f.blocks[0].hash(f.chain.get_context_id()).unwrap();
 		{
 			let mut download = f.body.download.lock();
+			let now = Instant::now();
 			let req = download.tasks[0].request.as_mut().unwrap();
 			req.peer = slow.info.addr.clone();
 			req.supplier = Arc::downgrade(&slow);
-			req.sent_at = Instant::now() - Duration::from_secs(2);
+			req.sent_at = now - Duration::from_secs(2);
+			for task in download.tasks.iter_mut().skip(1) {
+				let req = task.request.as_mut().unwrap();
+				req.peer = fast.info.addr.clone();
+				req.supplier = Arc::downgrade(&fast);
+				req.sent_at = now;
+			}
 		}
 		f.poll();
 		assert_eq!(fast_rx.try_iter().count(), 1);
+		assert_eq!(medium_rx.try_iter().count(), 0);
 		assert_eq!(
 			f.body
 				.download
@@ -3736,5 +3792,33 @@ mod tests {
 		f.deliver(0, &fast.info.addr);
 		assert!(f.body.download.lock().head_rescue.is_none());
 		assert_eq!(f.chain.head().unwrap().height, 1);
+	}
+
+	#[test]
+	fn mobile_ready_prefix_amortizes_small_batches_until_age_or_target() {
+		let mut f = Fixture::new(1_936_206, 20);
+		f.body.pibd_params = Arc::new(PibdParams::with_mobile_window_for_test(128));
+		f.extend_headers_to(SINGLE_BLOCK_TIP_DISTANCE + 20);
+		let (peer, _rx) = f.supplier(4410);
+		f.retain_window(64);
+		// target_batch = (64 / 4).clamp(16, 32) = 16; 4 blocks wait up to 1500ms.
+		for index in 0..4 {
+			f.deliver(index, &peer.info.addr);
+		}
+		assert_eq!(f.chain.head().unwrap().height, 0);
+		assert!(f.body.download.lock().ready_prefix_since.is_some());
+		// Once max age elapses, the held prefix flushes immediately.
+		{
+			let mut download = f.body.download.lock();
+			download.ready_prefix_since = Some(Instant::now() - Duration::from_millis(1_600));
+		}
+		f.poll();
+		assert_eq!(f.chain.head().unwrap().height, 4);
+		assert!(f.body.download.lock().ready_prefix_since.is_none());
+		// Delivering 16 blocks hits target_batch directly without waiting for age.
+		for index in 4..20 {
+			f.deliver(index, &peer.info.addr);
+		}
+		assert_eq!(f.chain.head().unwrap().height, 20);
 	}
 }

@@ -2119,16 +2119,21 @@ impl Chain {
 				// and infallible publication work.
 				let mut fork_point = Tip::try_from_header(&fork_point)?;
 				let mut accepted = Vec::with_capacity(blocks.len());
-				for b in blocks {
-					let prev = ctx.batch.get_previous_header(&b.header).map_err(|e| {
-						Error::StoreErr(e, format!("{} get previous header", op_name))
-					})?;
+				for (idx, b) in blocks.iter().enumerate() {
+					let prev_tip = if idx == 0 {
+						let prev = ctx.batch.get_previous_header(&b.header).map_err(|e| {
+							Error::StoreErr(e, format!("{} get previous header", op_name))
+						})?;
+						Tip::try_from_header(&prev)?
+					} else {
+						Tip::try_from_header(&blocks[idx - 1].header)?
+					};
 					let tip = Tip::try_from_header(&b.header)?;
 					let block_head =
 						(tip.total_difficulty > prev_head.total_difficulty).then_some(tip);
 					let status = self.determine_status(
 						block_head,
-						Tip::try_from_header(&prev)?,
+						prev_tip,
 						prev_head,
 						fork_point,
 					);
@@ -15030,6 +15035,50 @@ mod tests {
 
 		let res = genesis_block_sums(&genesis, 0, &secp);
 		assert!(matches!(res, Err(Error::Committed(_))), "got {:?}", res);
+	}
+
+	#[test]
+	fn process_blocks_series_batches_crypto_and_skips_known_header_pow() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		global::set_local_nrd_enabled(false);
+
+		let src_dir = mwc_crates::tempfile::tempdir().unwrap();
+		let dst_dir = mwc_crates::tempfile::tempdir().unwrap();
+		let src = mine_chain(src_dir.path().to_str().unwrap(), 5);
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let genesis_hash = src.get_header_by_height(0).unwrap().hash(0).unwrap();
+		let genesis = src.store.get_block(&genesis_hash).unwrap();
+		let dst = init_chain(&secp, dst_dir.path().to_str().unwrap(), genesis);
+
+		let blocks: Vec<Block> = (1..=4)
+			.map(|h| {
+				let hash = src.get_header_by_height(h).unwrap().hash(0).unwrap();
+				src.store.get_block(&hash).unwrap()
+			})
+			.collect();
+		let headers: Vec<BlockHeader> = blocks.iter().map(|b| b.header.clone()).collect();
+		dst.sync_block_headers(&headers, Options::NONE, 1).unwrap();
+
+		let mut bad_rp = blocks.clone();
+		bad_rp[1].body.outputs[0].proof.proof[0] ^= 1;
+		let rp_err = dst
+			.process_blocks(&mut secp, &bad_rp, Options::NONE, HashSet::new())
+			.unwrap_err();
+		assert!(rp_err.is_bad_data(), "expected bad data for rangeproof, got {rp_err:?}");
+		assert_eq!(dst.head().unwrap().height, 0);
+
+		let mut bad_sig = blocks.clone();
+		bad_sig[1].body.kernels[0].excess_sig = blocks[0].body.kernels[0].excess_sig;
+		let sig_err = dst
+			.process_blocks(&mut secp, &bad_sig, Options::NONE, HashSet::new())
+			.unwrap_err();
+		assert!(sig_err.is_bad_data(), "expected bad data for kernel sig, got {sig_err:?}");
+		assert_eq!(dst.head().unwrap().height, 0);
+
+		dst.process_blocks(&mut secp, &blocks, Options::NONE, HashSet::new())
+			.unwrap();
+		assert_eq!(dst.head().unwrap().height, 4);
+		dst.validate(&secp, false).unwrap();
 	}
 }
 

@@ -25,7 +25,9 @@ use mwc_core::consensus::HeaderDifficultyInfo;
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::Committed;
 use mwc_core::core::Transaction;
-use mwc_core::core::{block, Block, BlockHeader, BlockSums, OutputIdentifier, TransactionBody};
+use mwc_core::core::{
+	block, Block, BlockHeader, BlockSums, Output, OutputIdentifier, TransactionBody, TxKernel,
+};
 use mwc_core::difficulty_cache::DifficultyCache;
 use mwc_core::global;
 use mwc_core::pow;
@@ -596,27 +598,71 @@ pub fn process_blocks_series(
 	#[cfg(any(test, feature = "test-support"))]
 	let skip_pow = ctx.skip_pow();
 
+	let header_head = ctx.batch.header_head()?;
 	for b in blocks {
 		// Validate block for deny list, just in case
 		validate_header_hash(context_id, &b.header.hash(context_id)?)?;
 
-		// Reject invalid proof of work before any body/state processing.
-		validate_pow_only(
-			context_id,
-			&b.header,
-			ctx.pow_verifier,
-			#[cfg(any(test, feature = "test-support"))]
-			skip_pow,
-		)?;
+		if is_exact_known_header(context_id, &b.header, &header_head, &ctx.batch)? {
+			// Already validated and stored as an exact header that cannot increase header_head work.
+			ctx.batch.validate_checkpoint_header(&b.header)?;
+		} else {
+			// Reject invalid proof of work before any body/state processing.
+			validate_pow_only(
+				context_id,
+				&b.header,
+				ctx.pow_verifier,
+				#[cfg(any(test, feature = "test-support"))]
+				skip_pow,
+			)?;
 
-		// Process the header for the block.
-		// Note: We still want to process the full block if we have seen this header before
-		// as we may have processed it "header first" and not yet processed the full block.
-		process_block_header(context_id, &b.header, ctx, state_may_have_changed)?;
+			// Process the header for the block.
+			// Note: We still want to process the full block if we have seen this header before
+			// as we may have processed it "header first" and not yet processed the full block.
+			process_block_header(context_id, &b.header, ctx, state_may_have_changed)?;
+		}
+	}
 
-		// Validate the block itself, make sure it is internally consistent.
-		// Use the verifier_cache for verifying rangeproofs and kernel signatures.
-		validate_block(context_id, b, ctx, secp)?;
+	if blocks.len() == 1 {
+		validate_block(context_id, &blocks[0], ctx, secp)?;
+	} else {
+		let first_prev_offset = prev_header_store(&blocks[0].header, &ctx.batch)?.total_kernel_offset;
+		let total_outputs: usize = blocks.iter().map(|b| b.outputs().len()).sum();
+		let total_kernels: usize = blocks.iter().map(|b| b.kernels().len()).sum();
+		let mut commits = Vec::with_capacity(total_outputs);
+		let mut proofs = Vec::with_capacity(total_outputs);
+		let mut kernels = Vec::with_capacity(total_kernels);
+
+		for (idx, b) in blocks.iter().enumerate() {
+			if consensus::is_coinbase_binding_enabled(context_id, b.header.height)
+				&& b.coinbase_opening.is_none()
+			{
+				return Err(Error::BlockMissCoinbaseOpening);
+			}
+			let prev_offset = if idx == 0 {
+				&first_prev_offset
+			} else {
+				&blocks[idx - 1].header.total_kernel_offset
+			};
+			b.validate_non_crypto(context_id, prev_offset, secp)
+				.map_err(Error::Block)?;
+			for out in b.outputs() {
+				commits.push(out.commitment());
+				proofs.push(out.proof);
+			}
+			kernels.extend_from_slice(b.kernels());
+		}
+
+		if !commits.is_empty() {
+			for (commit_chunk, proof_chunk) in commits.chunks(128).zip(proofs.chunks(128)) {
+				Output::batch_verify_proofs(commit_chunk, proof_chunk, secp)
+					.map_err(|e| Error::Block(block::Error::from(e)))?;
+			}
+		}
+		for kernel_chunk in kernels.chunks(256) {
+			TxKernel::batch_sig_verify(context_id, kernel_chunk, secp)
+				.map_err(|e| Error::Block(block::Error::from(e)))?;
+		}
 	}
 
 	// Treat a known full block as duplicate only after the incoming block has

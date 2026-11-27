@@ -93,7 +93,9 @@ fn mobile_body_request_limit(mobile: bool, diagnostic: Option<&str>) -> Option<u
 		Some("21") => 21,
 		Some("48") => 48,
 		Some("64") => 64,
-		_ => 48,
+		Some("96") => 96,
+		Some("128") => 128,
+		_ => 128,
 	})
 }
 
@@ -198,7 +200,7 @@ impl PibdParams {
 	/// Number of simultaneous requests for blocks we should make per available peer.
 	pub fn get_blocks_request_per_peer(&self) -> usize {
 		if self.mobile_body_request_limit.is_some() {
-			return 12;
+			return 24;
 		}
 		self.cpu_num.saturating_mul(2).min(8)
 	}
@@ -244,7 +246,7 @@ impl PibdParams {
 	/// Exercise the mobile scheduler policy on host test fixtures.
 	#[cfg(feature = "test-support")]
 	pub fn with_mobile_window_for_test(window: usize) -> Self {
-		assert!([7, 14, 21, 48, 64].contains(&window));
+		assert!([7, 14, 21, 48, 64, 96, 128].contains(&window));
 		let mut params = Self::new();
 		params.mobile_body_request_limit = Some(window);
 		params
@@ -390,21 +392,29 @@ mod tests {
 	#[test]
 	fn ios_shipping_window_and_inbox_remain_bounded_across_latencies() {
 		let mut params = PibdParams::new();
-		for diagnostic in [None, Some(""), Some("invalid"), Some("250"), Some("48")] {
+		for diagnostic in [None, Some(""), Some("invalid"), Some("250"), Some("128")] {
 			params.mobile_body_request_limit = mobile_body_request_limit(true, diagnostic);
 			assert!(params.is_mobile_body_policy());
 			assert_eq!(
 				params.get_blocks_buffer_bytes_limit(),
 				Some(super::MOBILE_BODY_BUFFER_BYTES_LIMIT)
 			);
-			assert_eq!(params.get_blocks_request_per_peer(), 12);
+			assert_eq!(params.get_blocks_request_per_peer(), 24);
 			for latency in [None, Some(0), Some(500), Some(30_000)] {
-				assert_eq!(params.get_blocks_request_limit(latency), 48);
-				assert_eq!(params.get_blocks_inbox_limit(), 49);
-				assert_eq!(params.get_blocks_inbox_limit_for_tasks(48), 49);
+				assert_eq!(params.get_blocks_request_limit(latency), 128);
+				assert_eq!(params.get_blocks_inbox_limit(), 129);
+				assert_eq!(params.get_blocks_inbox_limit_for_tasks(128), 129);
 			}
 		}
-		for (value, expected) in [("7", 7), ("14", 14), ("21", 21), ("64", 64)] {
+		for (value, expected) in [
+			("7", 7),
+			("14", 14),
+			("21", 21),
+			("48", 48),
+			("64", 64),
+			("96", 96),
+			("128", 128),
+		] {
 			params.mobile_body_request_limit = mobile_body_request_limit(true, Some(value));
 			assert_eq!(params.get_blocks_request_limit(None), expected);
 			assert_eq!(params.get_blocks_inbox_limit(), expected + 1);

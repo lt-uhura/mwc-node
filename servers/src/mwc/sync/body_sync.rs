@@ -16,7 +16,7 @@ use crate::mwc::sync::sync_peers::SyncPeers;
 use crate::mwc::sync::sync_utils::{self, SyncRequestResponses, SyncResponse};
 use mwc_chain::pibd_params::PibdParams;
 use mwc_chain::types::SYNC_STATUS_TIP_DISTANCE;
-use mwc_chain::{Chain, Error, Options, SyncState, SyncStatus};
+use mwc_chain::{Chain, Error, Options, PreverifiedBlockCrypto, SyncState, SyncStatus};
 use mwc_core::core::hash::{Hash, Hashed};
 use mwc_core::core::{Block, BlockHeader};
 use mwc_core::global;
@@ -73,6 +73,7 @@ struct ReceivedBlock {
 	// A compact body can contain local txpool guesses. Never blame its peer
 	// for those guesses, and allow a full response to replace them.
 	reconstructed: bool,
+	preverified: Option<PreverifiedBlockCrypto>,
 }
 
 pub(super) struct IncomingBlock {
@@ -520,6 +521,36 @@ impl BodySync {
 		Ok((blocks, indices, true))
 	}
 
+	fn preverify_buffered_tasks(&self, download: &mut BodyDownload, secp: &mut Secp256k1) {
+		const MAX_PREVERIFY_BATCH: usize = 32;
+		let mut target_indices = Vec::new();
+		let mut blocks = Vec::new();
+		for (idx, task) in download.tasks.iter().enumerate() {
+			if task.obsolete {
+				continue;
+			}
+			if let Some(received) = &task.received {
+				if !received.reconstructed && received.preverified.is_none() {
+					target_indices.push(idx);
+					blocks.push(received.block.clone());
+					if blocks.len() >= MAX_PREVERIFY_BATCH {
+						break;
+					}
+				}
+			}
+		}
+		if blocks.is_empty() {
+			return;
+		}
+		if let Ok(tokens) = self.chain.preverify_blocks_crypto(secp, &blocks) {
+			for (idx, token) in target_indices.into_iter().zip(tokens) {
+				if let Some(received) = download.tasks[idx].received.as_mut() {
+					received.preverified = Some(token);
+				}
+			}
+		}
+	}
+
 	/// Apply only the ready prefix, including bodies already stored after a rewind.
 	/// Return the rejected supplier, if any: a bad buffered child must not be
 	/// attributed to the peer whose parent response made it ready.
@@ -534,6 +565,7 @@ impl BodySync {
 			if blocks.is_empty() {
 				download.ready_prefix_since = None;
 				if !reached_boundary {
+					self.preverify_buffered_tasks(download, secp);
 					return Ok(None);
 				}
 			} else {
@@ -543,20 +575,34 @@ impl BodySync {
 					&& blocks.len() < target_batch
 					&& since.elapsed() < Duration::from_millis(2_500)
 				{
+					self.preverify_buffered_tasks(download, secp);
 					return Ok(None);
 				}
 			}
 		} else {
 			let minimum_batch = (download.tasks.len() / 3).min(10);
 			if !reached_boundary && blocks.len() < minimum_batch {
+				self.preverify_buffered_tasks(download, secp);
 				return Ok(None);
 			}
 		}
 		if blocks.len() > 1 {
-			match self
-				.chain
-				.process_blocks(secp, &blocks, Options::NONE, Default::default())
-			{
+			let preverified: Vec<Option<PreverifiedBlockCrypto>> = indices
+				.iter()
+				.map(|&idx| {
+					download.tasks[idx]
+						.received
+						.as_ref()
+						.and_then(|received| received.preverified.clone())
+				})
+				.collect();
+			match self.chain.process_blocks_preverified(
+				secp,
+				&blocks,
+				&preverified,
+				Options::NONE,
+				Default::default(),
+			) {
 				Ok(_) => {
 					download.ready_prefix_since = None;
 					for index in indices {
@@ -646,6 +692,7 @@ impl BodySync {
 							block,
 							peer: supplier,
 							reconstructed,
+							preverified: None,
 						});
 					}
 					return Err(error);
@@ -1292,6 +1339,7 @@ impl BodySync {
 			block: block.clone(),
 			peer: peer.clone(),
 			reconstructed,
+			preverified: None,
 		});
 		let rescue_latency = if !reconstructed {
 			let matched_rescue = download
@@ -2083,6 +2131,7 @@ mod tests {
 				block: f.blocks[1].clone(),
 				peer: good.info.clone(),
 				reconstructed: false,
+				preverified: None,
 			});
 			let task = download
 				.tasks
@@ -2093,6 +2142,7 @@ mod tests {
 				block: f.blocks[3].clone(),
 				peer: good.info.clone(),
 				reconstructed: false,
+				preverified: None,
 			});
 			// Compact reconstructions end the full-block batch; never skip them.
 			for height in 2..=3 {
@@ -3258,6 +3308,7 @@ mod tests {
 				block: f.blocks[index].clone(),
 				peer: peer.info.clone(),
 				reconstructed: false,
+				preverified: None,
 			});
 		}
 		f.body
@@ -3269,6 +3320,7 @@ mod tests {
 			block: f.blocks[0].clone(),
 			peer: peer.info.clone(),
 			reconstructed: false,
+			preverified: None,
 		});
 		f.body
 			.apply_ready_tasks(&mut download, &mut f.secp, &f.scores)
@@ -3697,6 +3749,7 @@ mod tests {
 				block: f.blocks[0].clone(),
 				peer: peer.info.clone(),
 				reconstructed: false,
+				preverified: None,
 			}),
 		});
 		// Under normal size, fill_tasks adds remaining heights up to 24.

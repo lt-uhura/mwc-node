@@ -22,7 +22,7 @@ use crate::txhashset;
 use crate::types::{CommitPos, Options, SpentCommitmentRecord, SpentOutput, Tip};
 use mwc_core::consensus;
 use mwc_core::consensus::HeaderDifficultyInfo;
-use mwc_core::core::hash::{Hash, Hashed};
+use mwc_core::core::hash::{Hash, Hashed, HashWriter};
 use mwc_core::core::Committed;
 use mwc_core::core::Transaction;
 use mwc_core::core::{
@@ -31,6 +31,8 @@ use mwc_core::core::{
 use mwc_core::difficulty_cache::DifficultyCache;
 use mwc_core::global;
 use mwc_core::pow;
+use mwc_core::ser::Writeable;
+use mwc_keychain::BlindingFactor;
 use mwc_crates::crossbeam;
 use mwc_crates::lazy_static::lazy_static;
 use mwc_crates::log::{debug, error, info};
@@ -537,31 +539,82 @@ fn validate_header_difficulty(
 	Ok(target_difficulty)
 }
 
-/// Runs the block processing pipeline, including validation and finding a
-/// place for the new block in the chain.
-/// Returns new head if chain head updated and the "fork point" rewound to when processing the new block.
-pub fn process_blocks_series(
+/// Opaque stateless verification token bound to a block's header and body contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreverifiedBlockCrypto {
+	digest: Hash,
+}
+
+pub(crate) struct PrevalidatedSeries {
+	pub(crate) first_prev_offset: BlindingFactor,
+	pub(crate) digests: Vec<Hash>,
+}
+
+fn block_crypto_digest(context_id: u32, block: &Block) -> Result<Hash, Error> {
+	let mut hasher = HashWriter::new(context_id, false);
+	block
+		.header
+		.hash(context_id)?
+		.write(&mut hasher)
+		.map_err(|e| Error::Other(format!("digest header write failed: {e}")))?;
+	(block.outputs().len() as u64)
+		.write(&mut hasher)
+		.map_err(|e| Error::Other(format!("digest outputs len write failed: {e}")))?;
+	for out in block.outputs() {
+		out.write(&mut hasher)
+			.map_err(|e| Error::Other(format!("digest output write failed: {e}")))?;
+	}
+	(block.kernels().len() as u64)
+		.write(&mut hasher)
+		.map_err(|e| Error::Other(format!("digest kernels len write failed: {e}")))?;
+	for kernel in block.kernels() {
+		kernel
+			.write(&mut hasher)
+			.map_err(|e| Error::Other(format!("digest kernel write failed: {e}")))?;
+	}
+	Ok(hasher.into_hash())
+}
+
+/// Statlessly verify rangeproofs and kernel signatures across buffered blocks
+/// without acquiring chain write locks or database handles.
+pub fn preverify_blocks_crypto(
 	context_id: u32,
 	blocks: &[Block],
-	ctx: &mut BlockContext<'_>,
-	state_may_have_changed: &mut bool,
 	secp: &mut Secp256k1,
-) -> Result<(Option<Tip>, BlockHeader), Error> {
-	debug_assert!(!blocks.is_empty());
-	let first_block = blocks.first().ok_or(Error::Other(
-		"Invalid process_blocks_series param blocks - it is empty".into(),
-	))?;
+) -> Result<Vec<PreverifiedBlockCrypto>, Error> {
+	let total_outputs: usize = blocks.iter().map(|b| b.outputs().len()).sum();
+	let total_kernels: usize = blocks.iter().map(|b| b.kernels().len()).sum();
+	let mut commits = Vec::with_capacity(total_outputs);
+	let mut proofs = Vec::with_capacity(total_outputs);
+	let mut kernels = Vec::with_capacity(total_kernels);
+	let mut tokens = Vec::with_capacity(blocks.len());
+	for b in blocks {
+		for out in b.outputs() {
+			commits.push(out.commitment());
+			proofs.push(out.proof);
+		}
+		kernels.extend_from_slice(b.kernels());
+		tokens.push(PreverifiedBlockCrypto {
+			digest: block_crypto_digest(context_id, b)?,
+		});
+	}
+	if !commits.is_empty() {
+		for (commit_chunk, proof_chunk) in commits.chunks(128).zip(proofs.chunks(128)) {
+			Output::batch_verify_proofs(commit_chunk, proof_chunk, secp)
+				.map_err(|e| Error::Block(block::Error::from(e)))?;
+		}
+	}
+	for kernel_chunk in kernels.chunks(256) {
+		TxKernel::batch_sig_verify(context_id, kernel_chunk, secp)
+			.map_err(|e| Error::Block(block::Error::from(e)))?;
+	}
+	Ok(tokens)
+}
+
+fn validate_series_sequence(context_id: u32, blocks: &[Block]) -> Result<(), Error> {
 	for block in blocks {
 		validate_header_context_id(context_id, &block.header)?;
 	}
-	debug!(
-		"pipe: process_blocks_series {} at {}, blocks in series: {}",
-		first_block.hash(context_id)?,
-		first_block.header.height,
-		blocks.len()
-	);
-
-	// let's validate if series is correct
 	for i in 1..blocks.len() {
 		let b1 = &blocks[i - 1];
 		let b2 = &blocks[i];
@@ -587,6 +640,128 @@ pub fn process_blocks_series(
 			)));
 		}
 	}
+	Ok(())
+}
+
+pub(crate) fn prevalidate_blocks_series_stateless(
+	context_id: u32,
+	blocks: &[Block],
+	first_prev_offset: &BlindingFactor,
+	already_verified: &[Option<PreverifiedBlockCrypto>],
+	pow_verifier: fn(u32, &BlockHeader) -> Result<(), pow::Error>,
+	skip_pow: bool,
+	is_known_header: &[bool],
+	secp: &mut Secp256k1,
+) -> Result<PrevalidatedSeries, Error> {
+	if blocks.is_empty() || is_known_header.len() != blocks.len() {
+		return Err(Error::Other(
+			"Invalid prevalidate_blocks_series_stateless arguments".into(),
+		));
+	}
+	validate_series_sequence(context_id, blocks)?;
+	for (idx, b) in blocks.iter().enumerate() {
+		validate_header_hash(context_id, &b.header.hash(context_id)?)?;
+		if !is_known_header[idx] {
+			validate_pow_only(
+				context_id,
+				&b.header,
+				pow_verifier,
+				#[cfg(any(test, feature = "test-support"))]
+				skip_pow,
+			)?;
+			let _ = skip_pow;
+		}
+	}
+	let total_outputs: usize = blocks.iter().map(|b| b.outputs().len()).sum();
+	let total_kernels: usize = blocks.iter().map(|b| b.kernels().len()).sum();
+	let mut commits = Vec::with_capacity(total_outputs);
+	let mut proofs = Vec::with_capacity(total_outputs);
+	let mut kernels = Vec::with_capacity(total_kernels);
+	let mut digests = Vec::with_capacity(blocks.len());
+
+	for (idx, b) in blocks.iter().enumerate() {
+		if consensus::is_coinbase_binding_enabled(context_id, b.header.height)
+			&& b.coinbase_opening.is_none()
+		{
+			return Err(Error::BlockMissCoinbaseOpening);
+		}
+		let prev_offset = if idx == 0 {
+			first_prev_offset
+		} else {
+			&blocks[idx - 1].header.total_kernel_offset
+		};
+		b.validate_non_crypto(context_id, prev_offset, secp)
+			.map_err(Error::Block)?;
+		let digest = block_crypto_digest(context_id, b)?;
+		let token_matches = already_verified
+			.get(idx)
+			.and_then(|opt| opt.as_ref())
+			.is_some_and(|tok| tok.digest == digest);
+		if !token_matches {
+			for out in b.outputs() {
+				commits.push(out.commitment());
+				proofs.push(out.proof);
+			}
+			kernels.extend_from_slice(b.kernels());
+		}
+		digests.push(digest);
+	}
+
+	if !commits.is_empty() {
+		for (commit_chunk, proof_chunk) in commits.chunks(128).zip(proofs.chunks(128)) {
+			Output::batch_verify_proofs(commit_chunk, proof_chunk, secp)
+				.map_err(|e| Error::Block(block::Error::from(e)))?;
+		}
+	}
+	for kernel_chunk in kernels.chunks(256) {
+		TxKernel::batch_sig_verify(context_id, kernel_chunk, secp)
+			.map_err(|e| Error::Block(block::Error::from(e)))?;
+	}
+	Ok(PrevalidatedSeries {
+		first_prev_offset: first_prev_offset.clone(),
+		digests,
+	})
+}
+
+/// Runs the block processing pipeline, including validation and finding a
+/// place for the new block in the chain.
+/// Returns new head if chain head updated and the "fork point" rewound to when processing the new block.
+pub fn process_blocks_series(
+	context_id: u32,
+	blocks: &[Block],
+	ctx: &mut BlockContext<'_>,
+	state_may_have_changed: &mut bool,
+	secp: &mut Secp256k1,
+) -> Result<(Option<Tip>, BlockHeader), Error> {
+	process_blocks_series_with_prevalidated(
+		context_id,
+		blocks,
+		ctx,
+		state_may_have_changed,
+		secp,
+		None,
+	)
+}
+
+pub(crate) fn process_blocks_series_with_prevalidated(
+	context_id: u32,
+	blocks: &[Block],
+	ctx: &mut BlockContext<'_>,
+	state_may_have_changed: &mut bool,
+	secp: &mut Secp256k1,
+	prevalidated: Option<&PrevalidatedSeries>,
+) -> Result<(Option<Tip>, BlockHeader), Error> {
+	debug_assert!(!blocks.is_empty());
+	let first_block = blocks.first().ok_or(Error::Other(
+		"Invalid process_blocks_series param blocks - it is empty".into(),
+	))?;
+	debug!(
+		"pipe: process_blocks_series {} at {}, blocks in series: {}",
+		first_block.hash(context_id)?,
+		first_block.header.height,
+		blocks.len()
+	);
+	validate_series_sequence(context_id, blocks)?;
 
 	// Read current chain head from db via the batch.
 	// We use this for various operations later.
@@ -623,45 +798,63 @@ pub fn process_blocks_series(
 		}
 	}
 
-	if blocks.len() == 1 {
-		validate_block(context_id, &blocks[0], ctx, secp)?;
-	} else {
-		let first_prev_offset = prev_header_store(&blocks[0].header, &ctx.batch)?.total_kernel_offset;
-		let total_outputs: usize = blocks.iter().map(|b| b.outputs().len()).sum();
-		let total_kernels: usize = blocks.iter().map(|b| b.kernels().len()).sum();
-		let mut commits = Vec::with_capacity(total_outputs);
-		let mut proofs = Vec::with_capacity(total_outputs);
-		let mut kernels = Vec::with_capacity(total_kernels);
-
-		for (idx, b) in blocks.iter().enumerate() {
-			if consensus::is_coinbase_binding_enabled(context_id, b.header.height)
-				&& b.coinbase_opening.is_none()
-			{
-				return Err(Error::BlockMissCoinbaseOpening);
-			}
-			let prev_offset = if idx == 0 {
-				&first_prev_offset
-			} else {
-				&blocks[idx - 1].header.total_kernel_offset
-			};
-			b.validate_non_crypto(context_id, prev_offset, secp)
-				.map_err(Error::Block)?;
-			for out in b.outputs() {
-				commits.push(out.commitment());
-				proofs.push(out.proof);
-			}
-			kernels.extend_from_slice(b.kernels());
+	let prevalidated_matches = if let Some(pre) = prevalidated {
+		if pre.digests.len() == blocks.len() {
+			let first_prev_offset = prev_header_store(&blocks[0].header, &ctx.batch)?.total_kernel_offset;
+			first_prev_offset == pre.first_prev_offset
+				&& blocks
+					.iter()
+					.zip(&pre.digests)
+					.all(|(b, expected)| block_crypto_digest(context_id, b).is_ok_and(|d| d == *expected))
+		} else {
+			false
 		}
+	} else {
+		false
+	};
 
-		if !commits.is_empty() {
-			for (commit_chunk, proof_chunk) in commits.chunks(128).zip(proofs.chunks(128)) {
-				Output::batch_verify_proofs(commit_chunk, proof_chunk, secp)
+	if !prevalidated_matches {
+		if blocks.len() == 1 {
+			validate_block(context_id, &blocks[0], ctx, secp)?;
+		} else {
+			let first_prev_offset =
+				prev_header_store(&blocks[0].header, &ctx.batch)?.total_kernel_offset;
+			let total_outputs: usize = blocks.iter().map(|b| b.outputs().len()).sum();
+			let total_kernels: usize = blocks.iter().map(|b| b.kernels().len()).sum();
+			let mut commits = Vec::with_capacity(total_outputs);
+			let mut proofs = Vec::with_capacity(total_outputs);
+			let mut kernels = Vec::with_capacity(total_kernels);
+
+			for (idx, b) in blocks.iter().enumerate() {
+				if consensus::is_coinbase_binding_enabled(context_id, b.header.height)
+					&& b.coinbase_opening.is_none()
+				{
+					return Err(Error::BlockMissCoinbaseOpening);
+				}
+				let prev_offset = if idx == 0 {
+					&first_prev_offset
+				} else {
+					&blocks[idx - 1].header.total_kernel_offset
+				};
+				b.validate_non_crypto(context_id, prev_offset, secp)
+					.map_err(Error::Block)?;
+				for out in b.outputs() {
+					commits.push(out.commitment());
+					proofs.push(out.proof);
+				}
+				kernels.extend_from_slice(b.kernels());
+			}
+
+			if !commits.is_empty() {
+				for (commit_chunk, proof_chunk) in commits.chunks(128).zip(proofs.chunks(128)) {
+					Output::batch_verify_proofs(commit_chunk, proof_chunk, secp)
+						.map_err(|e| Error::Block(block::Error::from(e)))?;
+				}
+			}
+			for kernel_chunk in kernels.chunks(256) {
+				TxKernel::batch_sig_verify(context_id, kernel_chunk, secp)
 					.map_err(|e| Error::Block(block::Error::from(e)))?;
 			}
-		}
-		for kernel_chunk in kernels.chunks(256) {
-			TxKernel::batch_sig_verify(context_id, kernel_chunk, secp)
-				.map_err(|e| Error::Block(block::Error::from(e)))?;
 		}
 	}
 

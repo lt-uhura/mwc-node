@@ -1844,6 +1844,16 @@ impl Chain {
 		self.process_blocks(secp, std::slice::from_ref(&b), opts, source_peers)
 	}
 
+	/// Statlessly verify rangeproofs and kernel signatures across buffered blocks
+	/// without acquiring chain write locks.
+	pub fn preverify_blocks_crypto(
+		&self,
+		secp: &mut Secp256k1,
+		blocks: &[Block],
+	) -> Result<Vec<pipe::PreverifiedBlockCrypto>, Error> {
+		pipe::preverify_blocks_crypto(self.store.get_context_id(), blocks, secp)
+	}
+
 	/// Validate and commit a consecutive batch, including batches of one block.
 	/// Multiple blocks share a commit and cannot be rewound one block at a time;
 	/// callers must limit the batch to one near the tip. Supplier attribution is
@@ -1852,6 +1862,19 @@ impl Chain {
 		&self,
 		secp: &mut Secp256k1,
 		blocks: &[Block],
+		opts: Options,
+		source_peers: HashSet<String>,
+	) -> Result<Option<Tip>, Error> {
+		self.process_blocks_preverified(secp, blocks, &[], opts, source_peers)
+	}
+
+	/// Validate and commit a consecutive batch, reusing any valid off-lock
+	/// pre-verification tokens before taking chain write locks.
+	pub fn process_blocks_preverified(
+		&self,
+		secp: &mut Secp256k1,
+		blocks: &[Block],
+		preverified: &[Option<pipe::PreverifiedBlockCrypto>],
 		opts: Options,
 		source_peers: HashSet<String>,
 	) -> Result<Option<Tip>, Error> {
@@ -1865,7 +1888,7 @@ impl Chain {
 				pipe::validate_header_context_id(self.store.get_context_id(), &block.header)?;
 			}
 			self.check_block(first, opts)?;
-			match self.process_blocks_impl(secp, blocks, opts) {
+			match self.process_blocks_impl(secp, blocks, preverified, opts) {
 				Ok(tip) => Ok(tip),
 				Err(BlockProcessingError::NotCommitted(error)) => {
 					// A duplicate may have been committed concurrently after the
@@ -2086,6 +2109,7 @@ impl Chain {
 		&self,
 		secp: &mut Secp256k1,
 		blocks: &[Block],
+		preverified: &[Option<pipe::PreverifiedBlockCrypto>],
 		opts: Options,
 	) -> Result<Option<Tip>, BlockProcessingError> {
 		let op_name = if blocks.len() == 1 {
@@ -2093,7 +2117,60 @@ impl Chain {
 		} else {
 			"process_block_series"
 		};
+		let context_id = self.store.get_context_id();
+		#[cfg(any(test, feature = "test-support"))]
+		let skip_pow = opts.contains(Options::SKIP_POW);
+		#[cfg(not(any(test, feature = "test-support")))]
+		let skip_pow = false;
+
+		let preverify_start = Instant::now();
+		let prevalidated = if !blocks.is_empty() {
+			let snapshot = (|| -> Result<Option<_>, Error> {
+				let batch = self.store.batch_read()?;
+				let prev = match self.store.get_previous_header(&blocks[0].header) {
+					Ok(prev) => prev,
+					Err(NotFoundErr(_)) => return Ok(None),
+					Err(e) => return Err(Error::StoreErr(e, "prevalidate get previous header".into())),
+				};
+				let header_head = batch.header_head()?;
+				let mut known_headers = Vec::with_capacity(blocks.len());
+				for b in blocks {
+					known_headers.push(pipe::is_exact_known_header(
+						context_id,
+						&b.header,
+						&header_head,
+						&batch,
+					)?);
+				}
+				Ok(Some((prev.total_kernel_offset, known_headers)))
+			})()
+			.ok()
+			.flatten();
+
+			if let Some((first_prev_offset, known_headers)) = snapshot {
+				Some(
+					pipe::prevalidate_blocks_series_stateless(
+						context_id,
+						blocks,
+						&first_prev_offset,
+						preverified,
+						self.pow_verifier,
+						skip_pow,
+						&known_headers,
+						secp,
+					)
+					.map_err(BlockProcessingError::NotCommitted)?,
+				)
+			} else {
+				None
+			}
+		} else {
+			None
+		};
+		let preverify_ms = preverify_start.elapsed().as_secs_f64() * 1000.0;
+
 		let mut state_may_have_changed = false;
+		let lock_start = Instant::now();
 		let completion = {
 			let mut header_pmmr = self.header_pmmr.write();
 			let mut txhashset = self.txhashset.write();
@@ -2101,17 +2178,17 @@ impl Chain {
 				prepare_reconcile_heads_operation(&self.store, ChainOperationKind::ProcessBlock)?;
 			let marker_guard = self.set_pending_chain_operation_checked(&op)?;
 			let res = (|| {
-				let context_id = self.store.get_context_id();
 				let batch = self.store.batch_write()?;
 				let mut prev_head = batch.head()?;
 				let mut ctx = self.new_ctx(opts, batch, &mut header_pmmr, &mut txhashset)?;
 
-				let (head, fork_point) = pipe::process_blocks_series(
-					self.store.get_context_id(),
+				let (head, fork_point) = pipe::process_blocks_series_with_prevalidated(
+					context_id,
 					blocks,
 					&mut ctx,
 					&mut state_may_have_changed,
 					secp,
+					prevalidated.as_ref(),
 				)?;
 
 				// Prepare every fallible input to the acceptance callback before the
@@ -2171,11 +2248,18 @@ impl Chain {
 		};
 
 		if blocks.len() > 1 {
+			let lock_and_commit_ms = lock_start.elapsed().as_secs_f64() * 1000.0;
 			info!(
 				"Accepted {} blocks in series, heights {}..{}",
 				blocks.len(),
 				blocks[0].header.height,
 				blocks[blocks.len() - 1].header.height
+			);
+			info!(
+				"Series timing: blocks={} preverify_ms={:.1} lock_and_commit_ms={:.1}",
+				blocks.len(),
+				preverify_ms,
+				lock_and_commit_ms
 			);
 		}
 		for (b, (status, block_hash)) in blocks.iter().zip(accepted) {
@@ -15076,6 +15160,52 @@ mod tests {
 		assert_eq!(dst.head().unwrap().height, 0);
 
 		dst.process_blocks(&mut secp, &blocks, Options::NONE, HashSet::new())
+			.unwrap();
+		assert_eq!(dst.head().unwrap().height, 4);
+		dst.validate(&secp, false).unwrap();
+	}
+
+	#[test]
+	fn process_blocks_preverified_accepts_tokens_and_rejects_mutated_block() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		global::set_local_nrd_enabled(false);
+
+		let src_dir = mwc_crates::tempfile::tempdir().unwrap();
+		let dst_dir = mwc_crates::tempfile::tempdir().unwrap();
+		let src = mine_chain(src_dir.path().to_str().unwrap(), 5);
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let genesis_hash = src.get_header_by_height(0).unwrap().hash(0).unwrap();
+		let genesis = src.store.get_block(&genesis_hash).unwrap();
+		let dst = init_chain(&secp, dst_dir.path().to_str().unwrap(), genesis);
+
+		let blocks: Vec<Block> = (1..=4)
+			.map(|h| {
+				let hash = src.get_header_by_height(h).unwrap().hash(0).unwrap();
+				src.store.get_block(&hash).unwrap()
+			})
+			.collect();
+		let headers: Vec<BlockHeader> = blocks.iter().map(|b| b.header.clone()).collect();
+		dst.sync_block_headers(&headers, Options::NONE, 1).unwrap();
+
+		let tokens: Vec<Option<pipe::PreverifiedBlockCrypto>> = dst
+			.preverify_blocks_crypto(&mut secp, &blocks)
+			.unwrap()
+			.into_iter()
+			.map(Some)
+			.collect();
+
+		let mut mutated = blocks.clone();
+		mutated[1].body.outputs[0].proof.proof[0] ^= 1;
+		let mutated_err = dst
+			.process_blocks_preverified(&mut secp, &mutated, &tokens, Options::NONE, HashSet::new())
+			.unwrap_err();
+		assert!(
+			mutated_err.is_bad_data(),
+			"expected bad data for mutated block with original token, got {mutated_err:?}"
+		);
+		assert_eq!(dst.head().unwrap().height, 0);
+
+		dst.process_blocks_preverified(&mut secp, &blocks, &tokens, Options::NONE, HashSet::new())
 			.unwrap();
 		assert_eq!(dst.head().unwrap().height, 4);
 		dst.validate(&secp, false).unwrap();

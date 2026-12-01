@@ -978,7 +978,7 @@ where
 		file.set_len(buffer_start_offset)?;
 		file.seek(SeekFrom::Start(buffer_start_offset))?;
 		file.write_all(&self.buffer[..])?;
-		mwc_util::file::sync_file(&file)?;
+		mwc_util::file::sync_file_data(&file)?;
 		if self.parent_dir_needs_sync {
 			sync_parent_dir(&self.path)?;
 			self.parent_dir_needs_sync = false;

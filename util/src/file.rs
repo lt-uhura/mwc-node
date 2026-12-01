@@ -431,6 +431,15 @@ pub fn sync_file(file: &fs::File) -> io::Result<()> {
 	}
 }
 
+/// Flushes buffered file data without forcing extra full-device barrier flushes when supported.
+pub fn sync_file_data(file: &fs::File) -> io::Result<()> {
+	if cfg!(feature = "test-support") {
+		Ok(())
+	} else {
+		file.sync_data()
+	}
+}
+
 fn write_all_and_sync(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
 	file.write_all(bytes)?;
 	sync_file(file)

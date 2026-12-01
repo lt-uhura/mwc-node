@@ -538,10 +538,10 @@ impl BodySync {
 				}
 			} else {
 				let since = *download.ready_prefix_since.get_or_insert_with(Instant::now);
-				let target_batch = (download.tasks.len() / 4).clamp(16, 32);
+				let target_batch = (download.tasks.len() / 2).clamp(32, 64);
 				if !reached_boundary
 					&& blocks.len() < target_batch
-					&& since.elapsed() < Duration::from_millis(1_500)
+					&& since.elapsed() < Duration::from_millis(2_500)
 				{
 					return Ok(None);
 				}
@@ -3796,12 +3796,12 @@ mod tests {
 
 	#[test]
 	fn mobile_ready_prefix_amortizes_small_batches_until_age_or_target() {
-		let mut f = Fixture::new(1_936_206, 20);
+		let mut f = Fixture::new(1_936_206, 36);
 		f.body.pibd_params = Arc::new(PibdParams::with_mobile_window_for_test(128));
-		f.extend_headers_to(SINGLE_BLOCK_TIP_DISTANCE + 20);
+		f.extend_headers_to(SINGLE_BLOCK_TIP_DISTANCE + 36);
 		let (peer, _rx) = f.supplier(4410);
 		f.retain_window(64);
-		// target_batch = (64 / 4).clamp(16, 32) = 16; 4 blocks wait up to 1500ms.
+		// target_batch = (64 / 2).clamp(32, 64) = 32; 4 blocks wait up to 2500ms.
 		for index in 0..4 {
 			f.deliver(index, &peer.info.addr);
 		}
@@ -3810,15 +3810,15 @@ mod tests {
 		// Once max age elapses, the held prefix flushes immediately.
 		{
 			let mut download = f.body.download.lock();
-			download.ready_prefix_since = Some(Instant::now() - Duration::from_millis(1_600));
+			download.ready_prefix_since = Some(Instant::now() - Duration::from_millis(2_600));
 		}
 		f.poll();
 		assert_eq!(f.chain.head().unwrap().height, 4);
 		assert!(f.body.download.lock().ready_prefix_since.is_none());
-		// Delivering 16 blocks hits target_batch directly without waiting for age.
-		for index in 4..20 {
+		// Delivering 32 blocks hits target_batch directly without waiting for age.
+		for index in 4..36 {
 			f.deliver(index, &peer.info.addr);
 		}
-		assert_eq!(f.chain.head().unwrap().height, 20);
+		assert_eq!(f.chain.head().unwrap().height, 36);
 	}
 }

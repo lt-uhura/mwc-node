@@ -32,6 +32,8 @@ use mwc_util::ToHex;
 use mwc_crates::log::debug;
 use std::io::{self, ErrorKind, Write};
 
+const LEAF_SET_OPTIMIZE_FLUSH_INTERVAL: u32 = 16;
+
 /// Compact (roaring) bitmap representing the set of positions of
 /// leaves that are currently unpruned in the MMR.
 pub struct LeafSet {
@@ -41,6 +43,7 @@ pub struct LeafSet {
 	// First writes, snapshot copies and failed flushes must be retried even if
 	// the bitmap equals its backup (for example after discard).
 	needs_flush: bool,
+	flushes_since_optimize: u32,
 }
 
 impl LeafSet {
@@ -79,6 +82,7 @@ impl LeafSet {
 			bitmap_bak: bitmap.clone(),
 			bitmap,
 			needs_flush,
+			flushes_since_optimize: 0,
 		})
 	}
 
@@ -112,6 +116,7 @@ impl LeafSet {
 			bitmap_bak: bitmap.clone(),
 			bitmap,
 			needs_flush: true,
+			flushes_since_optimize: 0,
 		};
 
 		leaf_set.flush()?;
@@ -253,8 +258,15 @@ impl LeafSet {
 			return Ok(());
 		}
 		self.needs_flush = true;
-		// First run the optimization step on the bitmap.
-		self.bitmap.run_optimize();
+		// Run roaring optimization periodically rather than on every series commit.
+		if self.flushes_since_optimize == 0
+			|| self.flushes_since_optimize >= LEAF_SET_OPTIMIZE_FLUSH_INTERVAL
+		{
+			self.bitmap.run_optimize();
+			self.flushes_since_optimize = 1;
+		} else {
+			self.flushes_since_optimize += 1;
+		}
 
 		// Write the updated bitmap file to disk.
 		save_via_temp_file(&self.path, ".tmp", |file| {
@@ -432,6 +444,7 @@ mod tests {
 			bitmap: Bitmap::of(&vec![1, 2, 4, 5, 8]),
 			bitmap_bak: Bitmap::new(),
 			needs_flush: true,
+			flushes_since_optimize: 0,
 		};
 
 		leaf_set
@@ -455,6 +468,7 @@ mod tests {
 			bitmap: Bitmap::new(),
 			bitmap_bak: Bitmap::new(),
 			needs_flush: true,
+			flushes_since_optimize: 0,
 		};
 
 		match leaf_set.add(2) {
@@ -473,6 +487,7 @@ mod tests {
 			bitmap: Bitmap::of(&[1]),
 			bitmap_bak: Bitmap::new(),
 			needs_flush: true,
+			flushes_since_optimize: 0,
 		};
 
 		assert!(leaf_set.remove(0).unwrap());
@@ -540,6 +555,7 @@ mod tests {
 			bitmap: Bitmap::new(),
 			bitmap_bak: Bitmap::new(),
 			needs_flush: true,
+			flushes_since_optimize: 0,
 		};
 		let header = BlockHeader::default(0);
 		let full_hash = header.hash(0).unwrap().to_hex();
@@ -549,5 +565,32 @@ mod tests {
 		assert_eq!(full_hash.len(), 64);
 		assert!(PathBuf::from(format!("{}.{}", path.display(), full_hash)).exists());
 		assert!(!PathBuf::from(format!("{}.{}", path.display(), header.hash(0).unwrap())).exists());
+	}
+
+	#[test]
+	fn periodic_optimize_flushes_persist_identical_membership() {
+		let dir = mwc_crates::tempfile::tempdir().unwrap();
+		let path = dir.path().join("leaf.bin");
+		let mut leaves = LeafSet::open_or_create(&path).unwrap();
+		let mut expected = Vec::new();
+		let mut leaf_pos = 0u64;
+		for round in 0..24u64 {
+			while !pmmr::is_leaf(leaf_pos) {
+				leaf_pos += 1;
+			}
+			leaves.add(leaf_pos).unwrap();
+			expected.push(leaf_pos);
+			leaf_pos += 1;
+			if round % 3 == 2 {
+				let removed = expected.remove(0);
+				assert!(leaves.remove(removed).unwrap());
+			}
+			leaves.flush().unwrap();
+		}
+		let reopened = LeafSet::open(&path).unwrap();
+		assert_eq!(reopened.len(), expected.len() as u64);
+		for pos in &expected {
+			assert!(reopened.includes(*pos).unwrap(), "missing leaf pos {pos}");
+		}
 	}
 }

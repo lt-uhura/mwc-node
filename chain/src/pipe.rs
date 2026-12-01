@@ -37,15 +37,16 @@ use mwc_crates::crossbeam;
 use mwc_crates::lazy_static::lazy_static;
 use mwc_crates::log::{debug, error, info};
 use mwc_crates::num_cpus;
-use mwc_crates::parking_lot::{RecursiveRwLock, RecursiveRwLockWriteGuard};
-use mwc_crates::secp::pedersen::Commitment;
-use mwc_crates::secp::Secp256k1;
+use mwc_crates::parking_lot::{Mutex, RecursiveRwLock, RecursiveRwLockWriteGuard};
+use mwc_crates::secp::pedersen::{Commitment, RangeProof};
+use mwc_crates::secp::{ContextFlag, Secp256k1};
 use mwc_store::Error::NotFoundErr;
 use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::iter::FromIterator;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, OnceLock};
 
 /// Contextual information required to process a new block and either reject or
 /// accept it.
@@ -366,7 +367,8 @@ fn validate_pow_batch_parallel_inner(
 		return Ok(());
 	}
 
-	let worker_count = num_cpus::get().max(1).min(headers.len());
+	let worker_count = mwc_util::mobile_throttle::crypto_worker_limit(num_cpus::get().max(1))
+		.min(headers.len());
 	let chunk_size = (headers.len() + worker_count - 1) / worker_count;
 	// PoW validation is deliberately fail-fast. Once one chunk rejects the
 	// batch, continuing through otherwise valid chunks gives an untrusted peer
@@ -598,6 +600,25 @@ pub fn preverify_blocks_crypto(
 			digest: block_crypto_digest(context_id, b)?,
 		});
 	}
+	verify_crypto_batch(context_id, &commits, &proofs, &kernels, secp)?;
+	Ok(tokens)
+}
+
+struct CryptoVerifyJob {
+	context_id: u32,
+	commits: Vec<Commitment>,
+	proofs: Vec<RangeProof>,
+	kernels: Vec<TxKernel>,
+	reply: mpsc::SyncSender<Result<(), Error>>,
+}
+
+fn verify_crypto_slices_inline(
+	context_id: u32,
+	commits: &[Commitment],
+	proofs: &[RangeProof],
+	kernels: &[TxKernel],
+	secp: &mut Secp256k1,
+) -> Result<(), Error> {
 	if !commits.is_empty() {
 		for (commit_chunk, proof_chunk) in commits.chunks(128).zip(proofs.chunks(128)) {
 			Output::batch_verify_proofs(commit_chunk, proof_chunk, secp)
@@ -608,7 +629,77 @@ pub fn preverify_blocks_crypto(
 		TxKernel::batch_sig_verify(context_id, kernel_chunk, secp)
 			.map_err(|e| Error::Block(block::Error::from(e)))?;
 	}
-	Ok(tokens)
+	Ok(())
+}
+
+fn crypto_verify_worker() -> &'static Mutex<mpsc::SyncSender<CryptoVerifyJob>> {
+	static WORKER: OnceLock<Mutex<mpsc::SyncSender<CryptoVerifyJob>>> = OnceLock::new();
+	WORKER.get_or_init(|| {
+		let (tx, rx) = mpsc::sync_channel::<CryptoVerifyJob>(1);
+		std::thread::Builder::new()
+			.name("chain_crypto_verify".to_string())
+			.spawn(move || {
+				mwc_util::worker_qos::configure_sync_worker("crypto_verify");
+				let mut secp = Secp256k1::with_caps(ContextFlag::Commit);
+				while let Ok(job) = rx.recv() {
+					let res = match &mut secp {
+						Ok(secp) => verify_crypto_slices_inline(
+							job.context_id,
+							&job.commits,
+							&job.proofs,
+							&job.kernels,
+							secp,
+						),
+						Err(e) => Err(Error::Secp(*e)),
+					};
+					let _ = job.reply.send(res);
+				}
+			})
+			.expect("failed to spawn persistent crypto verification thread");
+		Mutex::new(tx)
+	})
+}
+
+/// Verifies batched rangeproofs and kernel signatures, fanning out a second worker
+/// on sufficiently large batches when permitted by mobile throttle policy.
+pub(crate) fn verify_crypto_batch(
+	context_id: u32,
+	commits: &[Commitment],
+	proofs: &[RangeProof],
+	kernels: &[TxKernel],
+	secp: &mut Secp256k1,
+) -> Result<(), Error> {
+	let workers = mwc_util::mobile_throttle::crypto_worker_limit(2);
+	if workers >= 2 && (commits.len() >= 64 || kernels.len() >= 128) {
+		if let Some(worker_guard) = crypto_verify_worker().try_lock() {
+			let mid_c = commits.len() / 2;
+			let mid_k = kernels.len() / 2;
+			let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+			let job = CryptoVerifyJob {
+				context_id,
+				commits: commits[mid_c..].to_vec(),
+				proofs: proofs[mid_c..].to_vec(),
+				kernels: kernels[mid_k..].to_vec(),
+				reply: reply_tx,
+			};
+			if worker_guard.try_send(job).is_ok() {
+				let local_res = verify_crypto_slices_inline(
+					context_id,
+					&commits[..mid_c],
+					&proofs[..mid_c],
+					&kernels[..mid_k],
+					secp,
+				);
+				let worker_res = reply_rx.recv().map_err(|_| {
+					Error::Other("crypto verification worker exited unexpectedly".into())
+				})?;
+				local_res?;
+				worker_res?;
+				return Ok(());
+			}
+		}
+	}
+	verify_crypto_slices_inline(context_id, commits, proofs, kernels, secp)
 }
 
 fn validate_series_sequence(context_id: u32, blocks: &[Block]) -> Result<(), Error> {
@@ -707,16 +798,7 @@ pub(crate) fn prevalidate_blocks_series_stateless(
 		digests.push(digest);
 	}
 
-	if !commits.is_empty() {
-		for (commit_chunk, proof_chunk) in commits.chunks(128).zip(proofs.chunks(128)) {
-			Output::batch_verify_proofs(commit_chunk, proof_chunk, secp)
-				.map_err(|e| Error::Block(block::Error::from(e)))?;
-		}
-	}
-	for kernel_chunk in kernels.chunks(256) {
-		TxKernel::batch_sig_verify(context_id, kernel_chunk, secp)
-			.map_err(|e| Error::Block(block::Error::from(e)))?;
-	}
+	verify_crypto_batch(context_id, &commits, &proofs, &kernels, secp)?;
 	Ok(PrevalidatedSeries {
 		first_prev_offset: first_prev_offset.clone(),
 		digests,
@@ -1141,7 +1223,10 @@ pub fn process_block_headers(
 	Ok(progress_time)
 }
 
-fn validate_header_batch_contiguous(context_id: u32, headers: &[BlockHeader]) -> Result<(), Error> {
+pub(crate) fn validate_header_batch_contiguous(
+	context_id: u32,
+	headers: &[BlockHeader],
+) -> Result<(), Error> {
 	for pair in headers.windows(2) {
 		let prev = &pair[0];
 		let next = &pair[1];
@@ -1585,7 +1670,7 @@ fn update_head(head: &Tip, batch: &store::Batch<'_>) -> Result<(), Error> {
 }
 
 // Whether the provided block totals more work than the chain tip
-fn has_more_work(header: &BlockHeader, head: &Tip) -> bool {
+pub(crate) fn has_more_work(header: &BlockHeader, head: &Tip) -> bool {
 	header.total_difficulty() > head.total_difficulty
 }
 
@@ -1926,7 +2011,8 @@ mod tests {
 			header.pow.proof.edge_bits = consensus::SECOND_POW_EDGE_BITS;
 		}
 
-		let worker_count = num_cpus::get().max(1).min(headers.len());
+		let worker_count = mwc_util::mobile_throttle::crypto_worker_limit(num_cpus::get().max(1))
+		.min(headers.len());
 		let chunk_size = (headers.len() + worker_count - 1) / worker_count;
 		let chunk_count = headers.chunks(chunk_size).count();
 		POW_TEST_CALLS.store(0, Ordering::SeqCst);

@@ -66,6 +66,7 @@ pub mod logger;
 pub use crate::logger::{init_logger, init_test_logger};
 
 // Static secp instance
+pub mod mobile_throttle;
 pub mod secp_static;
 pub mod sync_diagnostics;
 mod thread_cpu;

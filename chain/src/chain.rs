@@ -2361,9 +2361,48 @@ impl Chain {
 		base_time: u64,
 	) -> Result<u64, Error> {
 		self.ensure_chain_robust()?;
+		if headers.is_empty() {
+			return Ok(0);
+		}
 		let context_id = self.store.get_context_id();
 		for header in headers {
 			pipe::validate_header_context_id(context_id, header)?;
+		}
+		if pipe::validate_header_batch_contiguous(context_id, headers).is_ok() {
+			if let Some(last_header) = headers.last() {
+				let read_batch = self.store.batch_read()?;
+				let head = read_batch.header_head()?;
+				if !pipe::has_more_work(last_header, &head) {
+					let mut max_time = 0u64;
+					let mut all_stored_identical = true;
+					for header in headers {
+						let hash = header.hash(context_id)?;
+						if pipe::validate_header_hash(context_id, &hash).is_err()
+							|| read_batch.validate_checkpoint_header(header).is_err()
+						{
+							all_stored_identical = false;
+							break;
+						}
+						match read_batch.get_block_header(&hash) {
+							Ok(stored) if stored == *header => {}
+							_ => {
+								all_stored_identical = false;
+								break;
+							}
+						}
+						match read_batch.get_stored_header_progress_time(&hash)? {
+							Some(time) => max_time = max_time.max(time),
+							None => {
+								all_stored_identical = false;
+								break;
+							}
+						}
+					}
+					if all_stored_identical {
+						return Ok(max_time);
+					}
+				}
+			}
 		}
 		{
 			let mut header_pmmr = self.header_pmmr.write();
@@ -15209,6 +15248,87 @@ mod tests {
 			.unwrap();
 		assert_eq!(dst.head().unwrap().height, 4);
 		dst.validate(&secp, false).unwrap();
+	}
+
+	#[test]
+	fn verify_crypto_batch_handles_large_single_and_two_worker_batches() {
+		struct ResetThrottle;
+		impl Drop for ResetThrottle {
+			fn drop(&mut self) {
+				mwc_util::mobile_throttle::set_level(mwc_util::mobile_throttle::THROTTLE_NORMAL);
+			}
+		}
+		let _reset = ResetThrottle;
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		global::set_local_nrd_enabled(false);
+
+		let src_dir = mwc_crates::tempfile::tempdir().unwrap();
+		let src = mine_chain(src_dir.path().to_str().unwrap(), 3);
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let h1 = src.get_header_by_height(1).unwrap().hash(0).unwrap();
+		let block = src.store.get_block(&h1).unwrap();
+		let valid_out = &block.outputs()[0];
+		let valid_kernel = &block.kernels()[0];
+
+		let commits = vec![valid_out.commitment(); 72];
+		let proofs = vec![valid_out.proof; 72];
+		let kernels = vec![valid_kernel.clone(); 140];
+
+		mwc_util::mobile_throttle::set_level(mwc_util::mobile_throttle::THROTTLE_MODERATE);
+		pipe::verify_crypto_batch(0, &commits, &proofs, &kernels, &mut secp).unwrap();
+
+		mwc_util::mobile_throttle::set_level(mwc_util::mobile_throttle::THROTTLE_NORMAL);
+		pipe::verify_crypto_batch(0, &commits, &proofs, &kernels, &mut secp).unwrap();
+
+		let mut bad_proofs = proofs.clone();
+		bad_proofs[0].proof[0] ^= 1;
+		assert!(pipe::verify_crypto_batch(0, &commits, &bad_proofs, &kernels, &mut secp).is_err());
+
+		let mut bad_second_half = proofs;
+		let last_idx = bad_second_half.len() - 1;
+		bad_second_half[last_idx].proof[0] ^= 1;
+		assert!(
+			pipe::verify_crypto_batch(0, &commits, &bad_second_half, &kernels, &mut secp).is_err()
+		);
+	}
+
+	#[test]
+	fn sync_block_headers_duplicate_fast_path_skips_write_locks() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		global::set_local_nrd_enabled(false);
+
+		let src_dir = mwc_crates::tempfile::tempdir().unwrap();
+		let dst_dir = mwc_crates::tempfile::tempdir().unwrap();
+		let src = mine_chain(src_dir.path().to_str().unwrap(), 4);
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let genesis_hash = src.get_header_by_height(0).unwrap().hash(0).unwrap();
+		let genesis = src.store.get_block(&genesis_hash).unwrap();
+		let dst = init_chain(&secp, dst_dir.path().to_str().unwrap(), genesis);
+
+		let headers: Vec<BlockHeader> = (1..=3)
+			.map(|h| src.get_header_by_height(h).unwrap())
+			.collect();
+		assert_eq!(
+			dst.sync_block_headers(&headers, Options::NONE, 123_456)
+				.unwrap(),
+			123_456
+		);
+
+		// While read locks are held on the main thread, any cross-thread write lock
+		// acquisition in sync_block_headers would deadlock. The identical duplicate
+		// fast-path must finish cleanly without write locks and preserve 123_456.
+		dst.with_output_read_snapshot(|_| {
+			std::thread::scope(|s| {
+				let res = s.spawn(|| {
+					global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+					global::set_local_nrd_enabled(false);
+					dst.sync_block_headers(&headers, Options::NONE, 999_999)
+				});
+				assert_eq!(res.join().unwrap().unwrap(), 123_456);
+			});
+			Ok::<(), Error>(())
+		})
+		.unwrap();
 	}
 }
 

@@ -53,6 +53,18 @@ const SEED_RECONNECT_INTERVAL: u64 = 60;
 const PEER_Q_EXPECTED_SIZE: usize = 30;
 const PEER_CONNECT_POOL_SIZE: usize = PEER_Q_EXPECTED_SIZE;
 
+fn connect_pool_size_for(use_tor_connection: bool, is_ios: bool, throttle_level: u8) -> usize {
+	if is_ios && use_tor_connection {
+		match throttle_level {
+			0 => 20,
+			1 => 10,
+			_ => 6,
+		}
+	} else {
+		PEER_CONNECT_POOL_SIZE
+	}
+}
+
 // Clean up peers chances 1/100. Cleaning interval is 1 hour. I think we should be good with preventing much of the noise.
 const DELETE_ABSOLETE_PEER_CHANCES: u32 = 150;
 
@@ -82,9 +94,10 @@ pub fn connect_and_monitor(
 			// check seeds first
 			let now = time::Instant::now();
 			let mut seed_connect_time;
-			let mut peers_connect_time = now + time::Duration::from_secs(PEERS_CHECK_TIME_BOOST);
+			let mut peers_connect_time = now;
 			let mut expire_check_time = now + time::Duration::from_secs(EXPIRE_INTERVAL);
 			let mut peer_monitor_time = now;
+			let mut last_monitor_peers = now.checked_sub(time::Duration::from_secs(3)).unwrap_or(now);
 			let mut replacement_attempts = 0usize;
 
 			let mut connecting_history: HashMap<PeerAddr, time::Instant> = HashMap::new();
@@ -116,13 +129,13 @@ pub fn connect_and_monitor(
 				RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_usage()),
 			)
 			.ok();
-			let connect_pool_size = if cfg!(target_os = "ios") && use_tor_connection {
-				16
-			} else {
-				PEER_CONNECT_POOL_SIZE
-			};
 
 			loop {
+				let connect_pool_size = connect_pool_size_for(
+					use_tor_connection,
+					cfg!(target_os = "ios"),
+					mwc_util::mobile_throttle::level(),
+				);
 				if stop_state.is_stopped() {
 					break;
 				}
@@ -169,8 +182,16 @@ pub fn connect_and_monitor(
 
 				let previous_replacement_attempts = replacement_attempts;
 
+				if !has_enough_peers
+					&& listen_q_addrs.is_empty()
+					&& last_monitor_peers.elapsed() >= time::Duration::from_secs(3)
+				{
+					peer_monitor_time = now;
+				}
+
 				// monitor peers first, then process sent requests with 'listen_for_addrs'
-				if now > peer_monitor_time {
+				if now >= peer_monitor_time {
+					last_monitor_peers = now;
 					// monitor additional peers if we need to add more
 					if let Err(e) = monitor_peers(
 						peers.clone(),
@@ -701,11 +722,11 @@ fn listen_for_addrs(
 	}
 
 	let active_start_len = connection_threads.len();
-	let connect_pool_size = if cfg!(target_os = "ios") && use_tor_connection {
-		16
-	} else {
-		PEER_CONNECT_POOL_SIZE
-	};
+	let connect_pool_size = connect_pool_size_for(
+		use_tor_connection,
+		cfg!(target_os = "ios"),
+		mwc_util::mobile_throttle::level(),
+	);
 
 	while !listen_q_addrs.is_empty() {
 		if connection_threads.len() >= connect_pool_size

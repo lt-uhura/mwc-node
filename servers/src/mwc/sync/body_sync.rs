@@ -620,6 +620,9 @@ impl BodySync {
 					download
 						.tasks
 						.retain(|task| !task.obsolete || task.request.is_some());
+					if let Some(cooldown) = mwc_util::mobile_throttle::batch_cooldown() {
+						std::thread::sleep(cooldown);
+					}
 				}
 				Err(error) => {
 					info!(

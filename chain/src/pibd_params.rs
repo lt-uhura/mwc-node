@@ -200,7 +200,7 @@ impl PibdParams {
 	/// Number of simultaneous requests for blocks we should make per available peer.
 	pub fn get_blocks_request_per_peer(&self) -> usize {
 		if self.mobile_body_request_limit.is_some() {
-			return 24;
+			return mwc_util::mobile_throttle::scale_mobile_per_peer(24);
 		}
 		self.cpu_num.saturating_mul(2).min(8)
 	}
@@ -219,7 +219,7 @@ impl PibdParams {
 	/// Maximum body-sync tasks, including unanswered requests and buffered blocks.
 	pub fn get_blocks_request_limit(&self, average_latency_ms: Option<u32>) -> usize {
 		if let Some(limit) = self.mobile_body_request_limit {
-			return limit;
+			return mwc_util::mobile_throttle::scale_mobile_window(limit);
 		}
 		let req_limit = self.get_blocks_buffer_size() / 2;
 		cmp::max(

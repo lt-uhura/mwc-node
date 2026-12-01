@@ -63,7 +63,44 @@ const MAX_ADVERTISED_PEER_SOURCE_LIMITS: usize = 1000;
 const MAX_ADVERTISED_PEERS_PER_SOURCE_PER_HOUR: usize = 100;
 const ADVERTISED_PEERS_SOURCE_LIMIT_WINDOW: i64 = 60 * 60;
 const OUTBOUND_ROTATION_INTERVAL: StdDuration = StdDuration::from_secs(600);
+const IOS_SYNC_OUTBOUND_ROTATION_INTERVAL: StdDuration = StdDuration::from_secs(180);
 const MAX_OUTBOUND_EVICTIONS_PER_PASS: usize = 2;
+
+fn outbound_rotation_interval(sync_mode: bool) -> StdDuration {
+	if cfg!(target_os = "ios") && sync_mode {
+		IOS_SYNC_OUTBOUND_ROTATION_INTERVAL
+	} else {
+		OUTBOUND_ROTATION_INTERVAL
+	}
+}
+
+pub(crate) fn sort_outbound_rotation_candidates(
+	remaining: &mut [Arc<Peer>],
+	boost_capability: Capabilities,
+	excess_without_sync: usize,
+	prefer_slowest: bool,
+) {
+	if excess_without_sync == 0 && !prefer_slowest {
+		return;
+	}
+	remaining.sort_by_key(|peer| {
+		let cap_tier = if excess_without_sync > 0 {
+			peer.info.capabilities.contains(boost_capability)
+		} else {
+			false
+		};
+		let latency_key = if prefer_slowest && peer.info.is_outbound() {
+			let ms = peer
+				.response_latency()
+				.map(|d| d.as_millis())
+				.unwrap_or(2_000);
+			cmp::Reverse(ms)
+		} else {
+			cmp::Reverse(0u128)
+		};
+		(cap_tier, latency_key)
+	});
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BroadcastSummary {
@@ -1028,9 +1065,11 @@ impl Peers {
 		// An outbound removal already scheduled by health cleanup satisfies the
 		// timer for this pass. Inbound removals must not postpone outbound rotation.
 		let outbound_health_removal = evictions.iter().any(|(peer, _)| peer.info.is_outbound());
+		let sync_mode = boost_capability != Capabilities::UNKNOWN;
+		let rotation_interval = outbound_rotation_interval(sync_mode);
 		let rotation_due = !outbound_health_removal
 			&& now.saturating_duration_since(*self.last_outbound_eviction.lock())
-				>= OUTBOUND_ROTATION_INTERVAL;
+				>= rotation_interval;
 		let mut outbound_remaining = outbound_count;
 		let mut excess_inbound = remaining
 			.iter()
@@ -1046,11 +1085,13 @@ impl Peers {
 			.saturating_sub(max_outbound_count / 2);
 
 		remaining.shuffle(&mut rand::rng());
-		// Preserve the existing preference for removing peers unsuited to the
-		// sync stage, without ranking untrusted height/work/fee claims.
-		if excess_without_sync > 0 {
-			remaining.sort_by_key(|peer| peer.info.capabilities.contains(boost_capability));
-		}
+		let prefer_slowest = cfg!(target_os = "ios") && sync_mode;
+		sort_outbound_rotation_candidates(
+			&mut remaining,
+			boost_capability,
+			excess_without_sync,
+			prefer_slowest,
+		);
 		let mut outbound_evictions = 0;
 		for peer in remaining {
 			if preferred_peers.contains(&peer.info.addr) {

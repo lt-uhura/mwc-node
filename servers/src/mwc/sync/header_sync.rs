@@ -263,6 +263,32 @@ impl HeaderSync {
 			.get_locator_hashes(tip, &get_locator_heights(tip.height))
 	}
 
+	fn continuation_locator(
+		&self,
+		context_id: u32,
+		last: &BlockHeader,
+		expected_height: u64,
+	) -> Result<Vec<Hash>, mwc_chain::Error> {
+		if let Ok(head) = self.chain.header_head() {
+			if head.height > last.height
+				&& self
+					.chain
+					.get_header_by_height(last.height)
+					.ok()
+					.and_then(|canonical| canonical.hash(context_id).ok())
+					== last.hash(context_id).ok()
+			{
+				let jump_height = head.height.min(expected_height.saturating_sub(1));
+				if jump_height > last.height {
+					return self
+						.chain
+						.get_locator_hashes(head, &get_locator_heights(jump_height));
+				}
+			}
+		}
+		self.get_locator(mwc_chain::Tip::try_from_header(last)?)
+	}
+
 	/// Accept an unsolicited direct extension without changing any pending response.
 	/// Returns true only when this header advances the selected header chain.
 	pub(super) fn receive_header(
@@ -378,8 +404,10 @@ impl HeaderSync {
 					sync_peers.report_ok_response(peer);
 				}
 				Ok(true) => {
-					// Continue on the supplier's branch, even before it becomes our head.
-					req.locator = self.get_locator(mwc_chain::Tip::try_from_header(last)?)?;
+					// Continue from our selected header tip if another peer already advanced
+					// the same canonical branch past this supplier's batch.
+					req.locator =
+						self.continuation_locator(context_id, last, req.expected_height)?;
 					let supplier = supplier.ok_or_else(|| {
 						mwc_chain::Error::Other(format!(
 							"Peer {} disconnected before header download could continue",
@@ -1181,6 +1209,66 @@ mod tests {
 			assert!(matches!(error, mwc_chain::Error::InvalidBlocksSeries(_)));
 			assert!(f.requests.headers.read().is_empty());
 			assert!(!f.check(Instant::now() + Duration::from_secs(300)));
+		}
+
+		#[test]
+		fn continuation_locator_jumps_ahead_when_canonical_head_advanced() {
+			use mwc_core::consensus;
+			use mwc_core::core::pmmr::{ReadablePMMR, VecBackend, PMMR};
+
+			let f = Fixture::new();
+			let sync = &f.requests;
+			let chain = &sync.chain;
+
+			let mut prev = chain.get_header_by_height(0).unwrap();
+			let mut backend = VecBackend::new(0);
+			let mut mmr = PMMR::new(&mut backend);
+			mmr.push(&prev).unwrap();
+
+			let mut headers = Vec::new();
+			for height in 1..=6u64 {
+				let mut h = prev.clone();
+				h.height = height;
+				h.version = consensus::header_version(0, height);
+				h.prev_hash = prev.hash(0).unwrap();
+				h.prev_root = mmr.root().unwrap();
+				h.timestamp += mwc_crates::chrono::Duration::seconds(60);
+				h.output_mmr_size = mwc_core::core::pmmr::insertion_to_pmmr_index(
+					prev.output_mmr_count().unwrap() + 1,
+				)
+				.unwrap();
+				h.kernel_mmr_size = mwc_core::core::pmmr::insertion_to_pmmr_index(
+					prev.kernel_mmr_count().unwrap() + 1,
+				)
+				.unwrap();
+				h.pow.proof.nonces[0] = height;
+				h.pow.total_difficulty =
+					(prev.total_difficulty() + Difficulty::from_num(10)).unwrap();
+				mmr.push(&h).unwrap();
+				prev = h.clone();
+				headers.push(h);
+			}
+			chain
+				.sync_block_headers(&headers, mwc_chain::Options::SKIP_POW, 100)
+				.unwrap();
+
+			// When a lagging peer finishes at height 2 while canonical head is 6 and target is 10,
+			// the continuation locator starts at height 6 instead of height 2.
+			let jumped = sync.continuation_locator(0, &headers[1], 10).unwrap();
+			assert_eq!(jumped[0], headers[5].hash(0).unwrap());
+
+			// Respect expected_height - 1 ceiling so target-1..=target remains included.
+			let capped = sync.continuation_locator(0, &headers[1], 5).unwrap();
+			assert_eq!(capped[0], headers[3].hash(0).unwrap());
+
+			// Off-canonical header keeps the peer's own branch locator.
+			let mut fork = headers[1].clone();
+			fork.pow.proof.nonces[0] ^= 100;
+			chain
+				.sync_block_headers(&[fork.clone()], mwc_chain::Options::SKIP_POW, 100)
+				.unwrap();
+			let fork_locator = sync.continuation_locator(0, &fork, 10).unwrap();
+			assert_eq!(fork_locator[0], fork.hash(0).unwrap());
 		}
 	}
 }

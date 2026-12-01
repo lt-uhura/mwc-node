@@ -1293,9 +1293,10 @@ impl ArtiCore {
 			.storage()
 			.state_dir(CfgPath::new_literal(base_data_dir.join("state")));
 
+		let connect_timeout_secs = if cfg!(target_os = "ios") { 25 } else { 40 };
 		builder
 			.stream_timeouts()
-			.connect_timeout(Duration::from_secs(40))
+			.connect_timeout(Duration::from_secs(connect_timeout_secs))
 			.resolve_ptr_timeout(Duration::from_secs(40))
 			.resolve_timeout(Duration::from_secs(40));
 

@@ -1310,6 +1310,11 @@ impl<'a> Batch<'a> {
 		}
 	}
 
+	/// Read local progress metadata only if explicitly persisted.
+	pub fn get_stored_header_progress_time(&self, h: &Hash) -> Result<Option<u64>, Error> {
+		self.db.get_ser(&to_key(HEADER_PROGRESS_TIME_PREFIX, h))
+	}
+
 	/// Delete the block spent index.
 	fn delete_spent_index(&self, bh: &Hash) -> Result<(), Error> {
 		// Clean up the legacy input bitmap as well.

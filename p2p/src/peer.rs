@@ -2354,4 +2354,42 @@ mod tests {
 
 		assert!(matches!(peer.wait(), Err(Error::Timeout)));
 	}
+
+	#[test]
+	fn sort_outbound_rotation_candidates_prefers_slow_peers_then_unmeasured_then_fast() {
+		let slow = Arc::new(connected_block_extra_peer(3415, 0));
+		slow.record_response_latency(Duration::from_millis(4_500));
+		let unmeasured = Arc::new(connected_block_extra_peer(3416, 0));
+		let fast = Arc::new(connected_block_extra_peer(3417, 0));
+		fast.record_response_latency(Duration::from_millis(250));
+
+		let mut candidates = vec![fast.clone(), unmeasured.clone(), slow.clone()];
+		crate::peers::sort_outbound_rotation_candidates(
+			&mut candidates,
+			Capabilities::UNKNOWN,
+			0,
+			true,
+		);
+		let ports: Vec<u16> = candidates
+			.iter()
+			.map(|p| match p.info.addr {
+				PeerAddr::Ip(sock) => sock.port(),
+				_ => 0,
+			})
+			.collect();
+		assert_eq!(ports, vec![3415, 3416, 3417]);
+
+		// With excess_without_sync > 0, peers lacking sync capability still sort ahead
+		// of capable peers regardless of latency.
+		let incapable_fast = Arc::new(connected_test_peer());
+		incapable_fast.record_response_latency(Duration::from_millis(100));
+		let mut mixed = vec![slow, incapable_fast, fast];
+		crate::peers::sort_outbound_rotation_candidates(
+			&mut mixed,
+			Capabilities::PIBD_HIST,
+			1,
+			true,
+		);
+		assert!(!mixed[0].info.capabilities.contains(Capabilities::PIBD_HIST));
+	}
 }

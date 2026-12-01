@@ -253,6 +253,14 @@ fn process_request(input: String) -> Result<Value, String> {
 					.map_err(|e| format!("Unable to get mwc node stats data, {}", e))?;
 			serde_json::to_value(&stats).map_err(|e| format!("Json error: {}", e))?
 		}
+		"set_mobile_throttle" => {
+			let level: u8 = get_param(&params, "level")?;
+			if level > mwc_util::mobile_throttle::THROTTLE_SEVERE {
+				return Err(format!("Invalid mobile throttle level: {}", level));
+			}
+			let applied = mwc_util::mobile_throttle::set_level(level);
+			json!({ "level": applied })
+		}
 		_ => return Err(format!("Unknown method: {}", method)),
 	};
 
@@ -533,5 +541,40 @@ mod tests {
 
 		assert!(err.contains("HTTP status 404 Not Found"));
 		assert!(err.contains("missing"));
+	}
+
+	#[test]
+	fn mobile_throttle_dispatch_accepts_valid_levels_and_rejects_out_of_range() {
+		struct ResetThrottle;
+		impl Drop for ResetThrottle {
+			fn drop(&mut self) {
+				mwc_util::mobile_throttle::set_level(mwc_util::mobile_throttle::THROTTLE_NORMAL);
+			}
+		}
+		let _reset = ResetThrottle;
+
+		for level in [0u8, 1u8, 2u8] {
+			let request = json!({
+				"method": "set_mobile_throttle",
+				"params": { "level": level }
+			});
+			let reply: Value =
+				serde_json::from_str(&call_mwc_node_request(request.to_string())).unwrap();
+			assert_eq!(reply["success"], true);
+			assert_eq!(reply["result"]["level"], json!(level));
+			assert_eq!(mwc_util::mobile_throttle::level(), level);
+		}
+
+		let invalid = json!({
+			"method": "set_mobile_throttle",
+			"params": { "level": 3 }
+		});
+		let reply: Value =
+			serde_json::from_str(&call_mwc_node_request(invalid.to_string())).unwrap();
+		assert_eq!(reply["success"], false);
+		assert!(reply["error"]
+			.as_str()
+			.unwrap()
+			.contains("Invalid mobile throttle level"));
 	}
 }
